@@ -428,13 +428,29 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	NSUInteger layers = _shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray
 				? 6 * MAX(_shape.array_length, 1) : MAX(_shape.array_length, 1);
 
+	/* The type pairs a view may cross, measured on an M5 with macOS Metal's own
+	 * validation layer (docs/analysis/2026-12-18-rca-g46-genshin-residual-rendering.md
+	 * in the workspace): a 2D or 2DArray view of a cube or a cube array is legal there,
+	 * slice by slice, and so are the array pairs of one dimension. A cube-typed view is
+	 * legal too but only in whole cubes -- six slices at a time -- which the slice count
+	 * below already constrains. Rendering a cube face on native Metal needs no view at
+	 * all (the pass descriptor's slice picks the face); the view is how this driver
+	 * carries that face to the compiler library.
+	 */
 	BOOL type_ok = (type == _shape.type) ||
 		(type == MTLTextureType1D && _shape.type == MTLTextureType1DArray) ||
 		(type == MTLTextureType1DArray && _shape.type == MTLTextureType1D) ||
 		(type == MTLTextureType2D && _shape.type == MTLTextureType2DArray) ||
 		(type == MTLTextureType2DArray && _shape.type == MTLTextureType2D) ||
 		(type == MTLTextureTypeCube && _shape.type == MTLTextureTypeCubeArray) ||
-		(type == MTLTextureTypeCubeArray && _shape.type == MTLTextureTypeCube);
+		(type == MTLTextureTypeCubeArray && _shape.type == MTLTextureTypeCube) ||
+		(type == MTLTextureType2D &&
+		 (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)) ||
+		(type == MTLTextureType2DArray &&
+		 (_shape.type == MTLTextureTypeCube || _shape.type == MTLTextureTypeCubeArray)) ||
+		(type == MTLTextureType2DMultisample && _shape.type == MTLTextureType2DMultisampleArray) ||
+		(type == MTLTextureType2D &&
+		 (_shape.type == MTLTextureType2DMultisample || _shape.type == MTLTextureType2DMultisampleArray));
 
 	if (!type_ok) {
 		rw_print("texture view: requested type %lu incompatible with texture type %u\n",
@@ -910,26 +926,48 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 @end
 
 /*
- * The colour attachment of a pass that names a level other than 0
- * (MTLRenderPassAttachmentDescriptor.level): a view of that one level, released by the
- * autorelease pool that releases the encoder, and kept as long as the work by the work's own
- * retain. CoreAnimation's glass draws its blur pyramid one level a pass; drawing every pass into
+ * The attachment of a pass, as the one subresource the pass really renders: Metal's pass
+ * descriptor names a texture plus a mip level plus ONE slice (the cube face, array layer or
+ * volume plane), and on an Apple GPU the texture itself is attached -- measured there with a
+ * cube texture at slices 0, 2 and 5, validation layer included. The compiler library renders
+ * exactly one layer of one level and wants the attachment to be a plain 2D shape, so the
+ * level and the slice are folded into a typed view here: one level, one slice, typed 2D (or
+ * 2DMultisample, which is what the sample count of a multisample pass requires). This is the
+ * same translation rw_attachment_level already did for the level alone; the slice half is
+ * what Genshin's reflection probes need, six face passes a frame, and its absence cost every
+ * one of those draws ("colour attachment 0 is a MTLTextureTypeCube").
+ *
+ * CoreAnimation's glass draws its blur pyramid one level a pass; drawing every pass into
  * level 0 cleared the level the next pass reads, and the glass came out empty
- * (kernel-12377-cmd47-bo40). A view that cannot be made leaves the texture itself.
+ * (kernel-12377-cmd47-bo40). A view that cannot be made leaves the texture itself, so the
+ * failure keeps the shape it had before. Released by the autorelease pool that releases the
+ * encoder, and kept as long as the work by the work's own retain.
  */
 static id
-rw_attachment_level(id texture, NSUInteger level)
+rw_attachment_view(id texture, NSUInteger level, NSUInteger slice)
 {
-	if (texture == nil || level == 0)
+	if (texture == nil)
 		return texture;
 	NSUInteger mips = [texture mipmapLevelCount];
 	if (mips > 0 && level >= mips)
 		level = mips - 1;
-	if (level == 0)
+	NSUInteger type = [texture textureType];
+	/* rw_one_sample() leaves the object reporting the multisample shape it was asked for
+	 * while the texture underneath is a one-sample 2D (or 2DArray), so both the type this
+	 * attachment already is and the shape it must collapse to follow the downgraded
+	 * reality and not the descriptor: the pass draws one sample either way, and a
+	 * one-sample 2D at level 0 slice 0 needs no view at all. */
+	BOOL downgraded = rw_one_sample() && [texture sampleCount] > 1;
+	NSUInteger effective = downgraded
+		? (type == MTLTextureType2DMultisampleArray ? MTLTextureType2DArray : MTLTextureType2D)
+		: type;
+	BOOL multisample = [texture sampleCount] > 1 && !downgraded;
+	NSUInteger want = multisample ? MTLTextureType2DMultisample : MTLTextureType2D;
+	if (level == 0 && slice == 0 && effective == want)
 		return texture;
 	id view = [texture newTextureViewWithPixelFormat:[texture pixelFormat]
-					    textureType:[texture textureType]
+					    textureType:want
 						 levels:NSMakeRange(level, 1)
-						 slices:NSMakeRange(0, MAX([texture arrayLength], 1))];
+						 slices:NSMakeRange(slice, 1)];
 	return view != nil ? [view autorelease] : texture;
 }

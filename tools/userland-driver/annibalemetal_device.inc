@@ -593,6 +593,13 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		if (vertex_air != nil)
 			air_fail_dump([vertex_air bytes], [vertex_air length], "vertex", [[vertex name] UTF8String]);
 		rw_dump_linked(descriptor);
+		/* RW_AGAIN's first print is spent by the boot-time prewarm replay, which builds
+		 * the same pipeline before anyone is looking: the in-game refusal of Genshin's
+		 * screen-space shadows then never printed its reason at all. The first few of
+		 * every boot print outright; the powers of two after that are RW_AGAIN's. */
+		static unsigned long rw_refusals_;
+		if (++rw_refusals_ <= 16)
+			rw_print("this render pipeline is refused: %s\n", why);
 		RW_AGAIN("this render pipeline is refused: %s\n", why);
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}

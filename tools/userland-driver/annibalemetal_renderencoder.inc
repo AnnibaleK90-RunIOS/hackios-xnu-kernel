@@ -434,14 +434,15 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 					 (unsigned)[texture width], (unsigned)[texture height], i);
 			}
 		}
-		_color[i] = rw_attachment_level(texture, [attachment level]);
+		_color[i] = rw_attachment_view(texture, [attachment level], [attachment slice]);
 		_colorCount = i + 1;
 		_colorLevel[i] = (unsigned)[attachment level];
 		_colorSlice[i] = (unsigned)[attachment slice];
 		_resolve[i] = [attachment resolveTexture];
 		NSUInteger store = [attachment storeAction];
 		if (_resolve[i] != nil && rw_one_sample() && [texture sampleCount] > 1) {
-			_color[i] = rw_attachment_level(_resolve[i], [attachment resolveLevel]);
+			_color[i] = rw_attachment_view(_resolve[i], [attachment resolveLevel],
+						       [attachment resolveSlice]);
 			_resolve[i] = nil;
 		} else if (store == MTLStoreActionMultisampleResolve || store == MTLStoreActionStoreAndMultisampleResolve) {
 			if (_resolve[i] != nil) {
@@ -497,7 +498,11 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 		         "different textures; one texture carries both aspects here, so this "
 		         "pass is encoded with neither\n");
 	} else {
-		_depth = [(ztex != nil ? ztex : stex) retain];
+		if (ztex != nil) {
+			_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
+		} else {
+			_depth = [rw_attachment_view(stex, [sa level], [sa slice]) retain];
+		}
 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
 			_clearDepth = (float)[za clearDepth];
 			_clearsDepth = YES;
