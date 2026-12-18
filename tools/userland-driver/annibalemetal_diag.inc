@@ -218,8 +218,9 @@ rw_keep_air(const void *render, NSData *vertex, const char *vertex_name, NSData 
 	[rw_kept[i].vertex release];
 	[rw_kept[i].fragment release];
 	rw_kept[i].render = render;
-	rw_kept[i].vertex = !matched || getenv("ANNIBALE_REPLAY_VERTEX") != NULL ? [vertex copy] : nil;
-	rw_kept[i].fragment = matched ? nil : [fragment copy];
+	bool replay = getenv("ANNIBALE_REPLAY_VERTEX") != NULL;
+	rw_kept[i].vertex = !matched || replay ? [vertex copy] : nil;
+	rw_kept[i].fragment = matched && !replay ? nil : [fragment copy];
 	snprintf(rw_kept[i].vertex_name, sizeof(rw_kept[0].vertex_name), "%s",
 		 vertex_name ? vertex_name : "(none)");
 	snprintf(rw_kept[i].fragment_name, sizeof(rw_kept[0].fragment_name), "%s",
@@ -460,13 +461,17 @@ rw_capture_vertex(AnnibaleMetalWork *work, const void *render, unsigned commit, 
 {
 	@autoreleasepool {
 		NSMutableDictionary *buffers = [NSMutableDictionary dictionary];
-		NSData *vertex = nil;
-		NSString *entry = nil;
+		NSMutableDictionary *fragment_buffers = [NSMutableDictionary dictionary];
+		NSMutableDictionary *capture = [NSMutableDictionary dictionary];
+		NSData *vertex = nil, *fragment = nil;
+		NSString *entry = nil, *fragment_entry = nil;
 		pthread_mutex_lock(&rw_kept_lock);
 		for (unsigned i = 0; i < rw_kept_count; i++) {
 			if (rw_kept[i].render == render) {
 				vertex = [[rw_kept[i].vertex retain] autorelease];
+				fragment = [[rw_kept[i].fragment retain] autorelease];
 				entry = [NSString stringWithUTF8String:rw_kept[i].vertex_name];
+				fragment_entry = [NSString stringWithUTF8String:rw_kept[i].fragment_name];
 				break;
 			}
 		}
@@ -482,20 +487,57 @@ rw_capture_vertex(AnnibaleMetalWork *work, const void *render, unsigned commit, 
 			const uint8_t *bytes = [buffer contents];
 			size_t offset = work->vertexBufferOffsets[i], size = [buffer length];
 			if (!bytes || offset > size) {
-				rw_print("vertex capture: unreadable buffer %u of commit %u work %u\n", i, commit, index);
+				rw_print("vertex capture: unreadable vertex buffer %u of commit %u work %u\n",
+				    i, commit, index);
 				return;
 			}
 			buffers[[@(i) stringValue]] = [NSData dataWithBytesNoCopy:(void *)(bytes + offset)
 			    length:size - offset freeWhenDone:NO];
 		}
-		NSDictionary *capture = @{@"entry":entry, @"vertex":vertex, @"buffers":buffers,
-		    @"primitive":@(work->primitive), @"indexed":@(work->indexBuffer != nil),
-		    @"start":@(work->vertexStart), @"count":@(work->vertexCount),
-		    @"baseInstance":@(work->baseInstance), @"instances":@(work->instanceCount)};
+		for (unsigned i = 0; i < work->count; i++) {
+			id<MTLBuffer> buffer = work->buffers[i];
+			if (!buffer)
+				continue;
+			const uint8_t *bytes = [buffer contents];
+			size_t offset = work->bufferOffsets[i], size = [buffer length];
+			if (!bytes || offset > size) {
+				rw_print("vertex capture: unreadable fragment buffer %u of commit %u work %u\n",
+				    i, commit, index);
+				return;
+			}
+			fragment_buffers[[@(i) stringValue]] = [NSData dataWithBytesNoCopy:(void *)(bytes + offset)
+			    length:size - offset freeWhenDone:NO];
+		}
+		capture[@"entry"] = entry;
+		capture[@"vertex"] = vertex;
+		capture[@"buffers"] = buffers;
+		capture[@"fragmentBuffers"] = fragment_buffers;
+		if (fragment)
+			capture[@"fragment"] = fragment;
+		if (fragment_entry)
+			capture[@"fragmentEntry"] = fragment_entry;
+		capture[@"primitive"] = @(work->primitive);
+		capture[@"indexed"] = @(work->indexBuffer != nil);
+		capture[@"start"] = @(work->vertexStart);
+		capture[@"count"] = @(work->vertexCount);
+		capture[@"baseInstance"] = @(work->baseInstance);
+		capture[@"instances"] = @(work->instanceCount);
+		capture[@"baseVertex"] = @(work->baseVertex);
+		capture[@"indexType"] = @(work->indexType);
+		capture[@"indexOffset"] = @(work->indexBufferOffset);
+		if (work->indexBuffer != nil) {
+			id<MTLBuffer> buffer = work->indexBuffer;
+			const uint8_t *bytes = [buffer contents];
+			size_t offset = work->indexBufferOffset, size = [buffer length];
+			if (bytes && offset <= size)
+				capture[@"indexBytes"] = [NSData dataWithBytesNoCopy:(void *)(bytes + offset)
+				    length:size - offset freeWhenDone:NO];
+		}
+		NSDictionary *capture_plist = [[capture copy] autorelease];
 		NSString *name = [NSString stringWithFormat:@"rv-%d-%u-%u.plist", getpid(), commit, index];
 		NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
 		NSError *error = nil;
-		NSData *plist = [NSPropertyListSerialization dataWithPropertyList:capture
+		NSData *plist = [NSPropertyListSerialization dataWithPropertyList:capture_plist
 		    format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
 		if (plist && [plist writeToFile:path options:NSDataWritingAtomic error:&error])
 			rw_print("vertex capture: %lu bytes at %s\n", (unsigned long)[plist length],

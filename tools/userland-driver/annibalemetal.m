@@ -343,6 +343,14 @@ struct rwa_draw {
 	unsigned pass_opengl_mode_enabled;
 	unsigned point_coord_yflip_enabled;
 	float alpha_test_reference;
+
+	/* The stencil attachment when it is not the texture `depth` carries: Metal allows
+	 * the two attachments of a pass to be two textures (a Depth32Float beside a
+	 * Stencil8), which this GPU cannot map onto two buffers -- stencil lives nowhere
+	 * but beside a depth channel. The depth texture is the pass's zsbuf and the
+	 * stencil aspect operates on its combined storage; the stencil texture's own
+	 * bytes take no part yet. air_metal_render.h carries the whole of it. */
+	struct rwa_texture *stencil;
 };
 
 /*
@@ -465,11 +473,12 @@ _Static_assert(sizeof(struct rwa_render_info) == 116 &&
 		   offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
 	       "struct rwa_render_info here is not the shape air_metal.c asserts, and this "
 	       "one the LIBRARY writes into: too short is a buffer overrun");
-_Static_assert(sizeof(struct rwa_draw) == 344 &&
+_Static_assert(sizeof(struct rwa_draw) == 352 &&
 		   offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
 		   offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
 		   offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
-		   offsetof(struct rwa_draw, alpha_test_reference) == 336,
+		   offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
+		   offsetof(struct rwa_draw, stencil) == 344,
 	       "struct rwa_draw here is not the shape air_metal.c asserts: pass state was "
 	       "inserted in the middle, or only one of the two copies was rebuilt");
 

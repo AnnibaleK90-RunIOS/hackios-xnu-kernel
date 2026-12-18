@@ -48,6 +48,7 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	 * two attachment descriptors over one texture and a pass that clears the depth and
 	 * keeps the stencil is ordinary. */
 	id depth;
+	id stencil;   /* the separate stencil attachment, when it is not `depth` (rwa_draw) */
 	id depthStencilState;
 	float clearDepth;
 	unsigned clearStencil;

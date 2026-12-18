@@ -365,6 +365,7 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	BOOL _clears;
 	unsigned _discards;   /* MTLLoadActionDontCare (bit i), MTLLoadActionClear (bit 8 + i) */
 	id _depth;
+	id _stencil;
 	id _depthStencilState;
 	float _clearDepth;
 	unsigned _clearStencil;
@@ -494,9 +495,50 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	id stex = [sa texture];
 
 	if (ztex != nil && stex != nil && ztex != stex) {
-		rw_print("the depth attachment and the stencil attachment are two "
-		         "different textures; one texture carries both aspects here, so this "
-		         "pass is encoded with neither\n");
+		/*
+		 * Metal's two textures over one pass. This GPU keeps stencil nowhere but
+		 * beside a depth channel, so the library renders the pass into the depth
+		 * texture's combined storage and the stencil aspect operates there; the
+		 * stencil texture's own bytes neither enter nor leave the pass yet
+		 * (rwa_draw.stencil). What is logged once per shape is everything the copy
+		 * decision needs: the two sizes, the sample counts and the four load/store
+		 * actions, since a stencil that is always cleared and never stored costs
+		 * nothing to honour exactly inside the pass.
+		 */
+		_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
+		_stencil = [rw_attachment_view(stex, [sa level], [sa slice]) retain];
+		unsigned long long sig =
+		    (unsigned long long)[ztex width] * 1315423911u ^ (unsigned long long)[ztex height] << 13 ^
+		    (unsigned long long)[stex width] << 26 ^ (unsigned long long)[stex height] << 39 ^
+		    (unsigned long long)([za loadAction] + 3 * [za storeAction] +
+		                         9 * [sa loadAction] + 27 * [sa storeAction]) << 52 ^
+		    (unsigned long long)[ztex sampleCount];
+		static unsigned long long seen[32];
+		static unsigned seenCount;
+		bool known = false;
+		for (unsigned i = 0; i < seenCount && i < 32; i++)
+			known |= seen[i] == sig;
+		if (!known) {
+			if (seenCount < 32) seen[seenCount++] = sig;
+			rw_print("separate depth/stencil pass: depth %lux%lu fmt %lu %lu samples "
+			         "load %lu store %lu, stencil %lux%lu fmt %lu load %lu store %lu; "
+			         "the depth texture is the zsbuf and the stencil texture's own "
+			         "bytes take no part yet\n",
+			         (unsigned long)[ztex width], (unsigned long)[ztex height],
+			         (unsigned long)[ztex pixelFormat], (unsigned long)[ztex sampleCount],
+			         (unsigned long)[za loadAction], (unsigned long)[za storeAction],
+			         (unsigned long)[stex width], (unsigned long)[stex height],
+			         (unsigned long)[stex pixelFormat],
+			         (unsigned long)[sa loadAction], (unsigned long)[sa storeAction]);
+		}
+		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
+			_clearDepth = (float)[za clearDepth];
+			_clearsDepth = YES;
+		}
+		if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
+			_clearStencil = (unsigned)[sa clearStencil];
+			_clearsStencil = YES;
+		}
 	} else {
 		if (ztex != nil) {
 			_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
@@ -739,6 +781,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 			work->clearColor[i][c] = _clearColor[i][c];
 	}
 	work->depth = _depth;
+	work->stencil = _stencil;
 	work->depthStencilState = _depthStencilState;
 	work->clearDepth = _clearDepth;
 	work->clearStencil = _clearStencil;
@@ -807,6 +850,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		work->resolve[i] = _resolve[i];
 	}
 	work->depth = _depth;
+	work->stencil = _stencil;
 	work->depthStencilState = _depthStencilState;
 	work->stencilReference[0] = _stencilReference[0];
 	work->stencilReference[1] = _stencilReference[1];

@@ -709,6 +709,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		 * (-setViewport: has the whole of it). Without a viewport the contract's
 		 * default [0, 1] applies and the quad sits at 0, the near plane. */
 		.depth = [work->depth mesaTexture],
+		.stencil = [work->stencil mesaTexture],
 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
 		.depth_stencil = [work->depthStencilState mesaDepthStencil],
