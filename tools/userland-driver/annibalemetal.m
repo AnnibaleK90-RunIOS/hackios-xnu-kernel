@@ -351,6 +351,8 @@ struct rwa_draw {
 	 * stencil aspect operates on its combined storage; the stencil texture's own
 	 * bytes take no part yet. air_metal_render.h carries the whole of it. */
 	struct rwa_texture *stencil;
+	unsigned cull_mode, front_facing_winding, triangle_fill_mode;
+	float depth_bias, depth_bias_slope_scale, depth_bias_clamp;
 };
 
 /*
@@ -473,12 +475,18 @@ _Static_assert(sizeof(struct rwa_render_info) == 116 &&
 		   offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
 	       "struct rwa_render_info here is not the shape air_metal.c asserts, and this "
 	       "one the LIBRARY writes into: too short is a buffer overrun");
-_Static_assert(sizeof(struct rwa_draw) == 352 &&
+_Static_assert((int)MTLCullModeNone == 0 && (int)MTLCullModeFront == 1 && (int)MTLCullModeBack == 2 &&
+		   (int)MTLWindingClockwise == 0 && (int)MTLWindingCounterClockwise == 1 &&
+		   (int)MTLTriangleFillModeFill == 0 && (int)MTLTriangleFillModeLines == 1,
+	       "MTL rasterizer enums are not what air_metal_rast.inc assumes");
+_Static_assert(sizeof(struct rwa_draw) == 376 &&
 		   offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
 		   offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
 		   offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
 		   offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
-		   offsetof(struct rwa_draw, stencil) == 344,
+		   offsetof(struct rwa_draw, stencil) == 344 &&
+		   offsetof(struct rwa_draw, cull_mode) == 352 && offsetof(struct rwa_draw, depth_bias) == 364 &&
+		   offsetof(struct rwa_draw, depth_bias_clamp) == 372,
 	       "struct rwa_draw here is not the shape air_metal.c asserts: pass state was "
 	       "inserted in the middle, or only one of the two copies was rebuilt");
 

@@ -74,6 +74,8 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	BOOL passOpenGLModeEnabled;
 	BOOL pointCoordYFlipEnabled;
 	float alphaTestReference;
+	unsigned cullMode, frontFacingWinding, triangleFillMode;
+	float depthBias, depthBiasSlopeScale, depthBiasClamp;
 	unsigned primitive, vertexStart, vertexCount;
 	/* the index buffer of an indexed draw and the three numbers that come with it in
 	 * the same Metal call; indexBuffer nil is -drawPrimitives:, and then vertexCount

@@ -7,16 +7,13 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-ENCODER_SRC = ROOT / "userland-driver" / "annibalemetal_renderencoder.inc"
+ENCODER_SRC = ROOT / "userland-driver" / "annibalemetal_g31_trace.inc"
 
 
 def extract_g31_helpers() -> str:
     text = ENCODER_SRC.read_text()
     start = text.index("static unsigned\nrw_g31_trace_limit(void)")
-    # Ends before the g32 probe's #include: that include is part of the device translation unit,
-    # not of the g31 helpers, and there is no copy of it next to the harness's test.m.
-    end = text.index('\n#include "annibalemetal_g32_probe.inc"')
-    return text[start:end]
+    return text[start:]
 
 
 HARNESS = r"""

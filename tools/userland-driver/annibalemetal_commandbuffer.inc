@@ -768,6 +768,12 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		.pass_opengl_mode_enabled = work->passOpenGLModeEnabled ? 1u : 0u,
 		.point_coord_yflip_enabled = work->pointCoordYFlipEnabled ? 1u : 0u,
 		.alpha_test_reference = work->alphaTestReference,
+		.cull_mode = work->cullMode,
+		.front_facing_winding = work->frontFacingWinding,
+		.triangle_fill_mode = work->triangleFillMode,
+		.depth_bias = work->depthBias,
+		.depth_bias_slope_scale = work->depthBiasSlopeScale,
+		.depth_bias_clamp = work->depthBiasClamp,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
