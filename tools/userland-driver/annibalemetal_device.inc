@@ -819,9 +819,11 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		rw_print("%s\n", why);
 		return nil;
 	}
-	return [[AnnibaleMetalSampler alloc] initWithAnnibaleDevice:self
-							 sampler:sampler
-						      descriptor:descriptor];
+	AnnibaleMetalSampler *object = [[AnnibaleMetalSampler alloc] initWithAnnibaleDevice:self
+									 sampler:sampler
+							      descriptor:descriptor];
+	rw_sampler_register(object, &state);
+	return object;
 }
 
 /*

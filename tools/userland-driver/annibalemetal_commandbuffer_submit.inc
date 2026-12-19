@@ -579,6 +579,8 @@ rw_yield_adopt(struct rwa_device *device)
 			if (sync && ![self syncDraw:work index:work_index sample:sample why:why size:sizeof(why)]) {
 				goto done;
 			}
+			if (matched && getenv("ANNIBALE_REPLAY_VERTEX") != NULL)
+				rw_capture_outputs(work);
 			/* The window line reports draws by the microsecond on average, which is
 			 * the wrong shape for the first draw of a process: that one carries the
 			 * library's own setup and can take seconds. Said on its own line. */

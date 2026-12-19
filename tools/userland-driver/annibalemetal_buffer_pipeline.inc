@@ -442,27 +442,45 @@
 	if (vdesc != nil) {
 		id attrs = [vdesc attributes];
 		id layouts = [vdesc layouts];
-		for (unsigned i = 0; i < 4; i++) {
+		for (unsigned i = 0; i < 31; i++) {
 			id a = attrs != nil ? [attrs objectAtIndexedSubscript:i] : nil;
-			if (a == nil) {
+			if (a == nil)
 				continue;
-			}
 			unsigned fmt = (unsigned)[a format];
 			unsigned off = (unsigned)[a offset];
 			unsigned bi = (unsigned)[a bufferIndex];
-			unsigned st = 0;
-			if (fmt != 0 && layouts != nil && bi < RW_MAX_BUFFERS) {
-				id l = [layouts objectAtIndexedSubscript:bi];
-				if (l != nil) {
-					st = (unsigned)[l stride];
+			_vdescAttr[i][0] = fmt;
+			_vdescAttr[i][1] = off;
+			_vdescAttr[i][2] = bi;
+			if (i < 4) {
+				unsigned st = 0;
+				if (fmt != 0 && layouts != nil && bi < RW_MAX_BUFFERS) {
+					id l = [layouts objectAtIndexedSubscript:bi];
+					if (l != nil)
+						st = (unsigned)[l stride];
 				}
+				_vattrMeta[i][0] = fmt;
+				_vattrMeta[i][1] = off;
+				_vattrMeta[i][2] = bi;
+				_vattrMeta[i][3] = st;
 			}
-			_vattrMeta[i][0] = fmt;
-			_vattrMeta[i][1] = off;
-			_vattrMeta[i][2] = bi;
-			_vattrMeta[i][3] = st;
+		}
+		for (unsigned k = 0; k < 31; k++) {
+			id l = layouts != nil ? [layouts objectAtIndexedSubscript:k] : nil;
+			if (l == nil)
+				continue;
+			_vdescLayout[k][0] = (unsigned)[l stride];
+			_vdescLayout[k][1] = (unsigned)[l stepFunction];
+			_vdescLayout[k][2] = (unsigned)[l stepRate];
 		}
 	}
+	for (unsigned i = 0; i < 8; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *fmtatt = descriptor != nil ?
+		    [[descriptor colorAttachments] objectAtIndexedSubscript:i] : nil;
+		_colorFormats[i] = fmtatt != nil ? (unsigned)[fmtatt pixelFormat] : 0;
+	}
+	_depthFormat = descriptor != nil ? (unsigned)[descriptor depthAttachmentPixelFormat] : 0;
+	_stencilFormat = descriptor != nil ? (unsigned)[descriptor stencilAttachmentPixelFormat] : 0;
 	for (unsigned i = 0; i < 8; i++) {
 		MTLRenderPipelineColorAttachmentDescriptor *att = descriptor != nil ?
 		    [[descriptor colorAttachments] objectAtIndexedSubscript:i] : nil;
@@ -520,6 +538,11 @@
 {
 	return index < 4 ? (const struct rw_g32_vattr_meta *)_vattrMeta[index] : NULL;
 }
+- (const unsigned *)vertexDescAttrs   { return &_vdescAttr[0][0]; }
+- (const unsigned *)vertexDescLayouts { return &_vdescLayout[0][0]; }
+- (const unsigned *)colorFormats      { return _colorFormats; }
+- (unsigned)depthFormat               { return _depthFormat; }
+- (unsigned)stencilFormat             { return _stencilFormat; }
 - (BOOL)writesDepth           { return _info.fragment_writes_depth != 0; }
 - (unsigned)vertexStreamMask  { return _info.vertex_stream_mask; }
 - (unsigned)vertexStreamCount { return _info.vertex_streams; }

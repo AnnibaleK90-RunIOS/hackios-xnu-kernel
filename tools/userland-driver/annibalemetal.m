@@ -1028,12 +1028,25 @@ struct rw_g32_vattr_meta;
 	NSString *_vertexName;
 	NSString *_fragmentName;
 	unsigned _vattrMeta[4][4]; /* [attr 0..3] = { format, offset, buffer_index, stride } */
+	/* the whole vertex descriptor and the attachment formats, for rw_capture_vertex:
+	 * a replayed draw is only the draw it was when every attribute is fetched the way
+	 * the game declared it, and the harvest's copy is matched to a capture by module
+	 * bytes the capture itself does not always keep whole */
+	unsigned _vdescAttr[31][3];   /* format, offset, buffer_index; format 0 = unconfigured */
+	unsigned _vdescLayout[31][3]; /* stride, step_function, step_rate */
+	unsigned _colorFormats[8];
+	unsigned _depthFormat, _stencilFormat;
 }
 - (struct rwa_render *)render;
 - (const struct rwa_color_blend *)colorBlendAtIndex:(unsigned)index;
 - (NSString *)vertexFunctionName;
 - (NSString *)fragmentFunctionName;
 - (const struct rw_g32_vattr_meta *)vertexAttrMeta:(unsigned)index;
+- (const unsigned *)vertexDescAttrs;    /* 31x3, format/offset/buffer_index */
+- (const unsigned *)vertexDescLayouts;  /* 31x3, stride/step_function/step_rate */
+- (const unsigned *)colorFormats;       /* 8 */
+- (unsigned)depthFormat;
+- (unsigned)stencilFormat;
 /* Not part of any Metal protocol: whether this pipeline's fragment shader stores to
  * [[depth]], which only whoever read the shader knows. A pass without a depth attachment
  * drops those writes -- Metal's own behaviour -- and a draw that says so is the difference

@@ -27,6 +27,7 @@ static struct {
 	unsigned (*texture_set_purgeable)(struct rwa_texture *, unsigned, char *, size_t);
 	bool (*texture_is_purgeable)(const struct rwa_texture *);
 	__typeof__(&rwa_texture_thumbnail) texture_thumbnail;
+	void (*texture_dump)(struct rwa_texture *);
 	__typeof__(&rwa_buffer_set_mirror) buffer_set_mirror;
 	__typeof__(&rwa_buffer_from_memory) buffer_from_memory;
 	__typeof__(&rwa_buffer_from_surface) buffer_from_surface;
@@ -149,6 +150,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_set_purgeable = dlsym(mesa.handle, "rwa_texture_set_purgeable");
 	*(void **)&mesa.texture_is_purgeable = dlsym(mesa.handle, "rwa_texture_is_purgeable");
 	*(void **)&mesa.texture_thumbnail = dlsym(mesa.handle, "rwa_texture_thumbnail");
+	*(void **)&mesa.texture_dump = dlsym(mesa.handle, "rwa_texture_dump");
 	*(void **)&mesa.buffer_set_mirror = dlsym(mesa.handle, "rwa_buffer_set_mirror");
 	*(void **)&mesa.buffer_from_memory = dlsym(mesa.handle, "rwa_buffer_from_memory");
 	*(void **)&mesa.buffer_from_surface = dlsym(mesa.handle, "rwa_buffer_from_surface");
