@@ -300,7 +300,9 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 void
 annibale_gpu_busy_total(uint64_t *microseconds)
 {
-	*microseconds = annibale_platform_is_annibale() ? adreno8_retired_total * 10 / 192 : 0;
+	uint64_t total = annibale_platform_is_annibale() ?
+	    __atomic_load_n(&adreno8_retired_total, __ATOMIC_RELAXED) : 0;
+	*microseconds = total * 10 / 192;
 }
 
 void

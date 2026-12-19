@@ -458,6 +458,7 @@ def driver_case(mod, rows_text: str) -> subprocess.CompletedProcess:
         td = Path(tmp)
         (td / "MiniFramebufferScale.h").write_text(mod.SCALE_H.read_text())
         (td / "MiniFramebufferIsland.h").write_text(ISLAND_H.read_text())
+        (td / "MiniFramebufferMirror.h").write_text(mod.MIRROR_H.read_text())
         src = td / "test_island_driver.cpp"
         exe = td / "test_island_driver"
         src.write_text(code)
@@ -494,11 +495,11 @@ def main() -> int:
 
     call = ("\t\t/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */\n"
             "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, out, false);\n\t\t}\n")
-    guard = "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, out, false);\n\t\t}\n\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0,"
+    guard = call
     copy = "fb_island_row(&fIslandCopy, r,"
     mutations = {
         "drawRows() call dropped": rows_text.replace(call, ""),
-        "one-layer guard dropped": rows_text.replace(guard, "\t\tfb_island_row(&fIsland, y, out, false);\n\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0,"),
+        "one-layer guard dropped": rows_text.replace(guard, "\t\tfb_island_row(&fIsland, y, out, false);\n"),
         "copy mask dropped": rows_text.replace(copy, "(void)(&fIslandCopy, r,"),
     }
     for label, text in mutations.items():

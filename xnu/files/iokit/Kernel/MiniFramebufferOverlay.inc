@@ -61,7 +61,6 @@ IOMobileFramebuffer::overlayStart(void)
 	bzero(&fOverlay, sizeof(fOverlay));
 	nanoseconds_to_absolutetime(250 * NSEC_PER_MSEC, &fOverlay.sample_period);
 	nanoseconds_to_absolutetime(3ull * NSEC_PER_SEC, &fOverlay.orientation_timeout);
-	nanoseconds_to_absolutetime(FB_OVERLAY_FRAME_STALE_MS * NSEC_PER_MSEC, &fOverlay.frame_stale);
 	fOverlay.supported = fPanelWidth >= FB_OVERLAY_HEIGHT + 48 && fPanelHeight >= FB_OVERLAY_WIDTH + 48;
 	if (!fOverlay.supported) {
 		return;
@@ -70,6 +69,17 @@ IOMobileFramebuffer::overlayStart(void)
 	fOverlay.enabled = gFBOverlay != 0;
 	if (fOverlay.enabled) {
 		fb_overlay_allocate(this);
+	}
+}
+
+static void
+fb_overlay_restore_buffer(uint8_t *base, uint32_t row_bytes,
+    const struct fb_overlay_layout *old, const uint32_t *shadow)
+{
+	for (uint32_t row = 0; row < old->height; row++) {
+		uint32_t *scanout = (uint32_t *)(base + (size_t)(old->y0 + row) * row_bytes) + old->x0;
+
+		memcpy(scanout, shadow + row * old->width, old->width * sizeof(uint32_t));
 	}
 }
 
@@ -114,7 +124,6 @@ fb_overlay_effective_orientation(struct fb_overlay_state * overlay, uint64_t now
 void
 IOMobileFramebuffer::overlayPrepareMirror(void)
 {
-	const struct fb_overlay_layout *capture;
 	unsigned target;
 	uint64_t now;
 
@@ -127,33 +136,52 @@ IOMobileFramebuffer::overlayPrepareMirror(void)
 	    fIsland.h != 0 ? (uint32_t)(fIsland.y0 + fIsland.h) : 0,
 	    fb_overlay_effective_orientation(&fOverlay, now));
 	if (fOverlay.drawn[target] &&
-	    !fb_overlay_layout_same(&fOverlay.target_layout[target], &fOverlay.layout)) {
+	    (!fOverlay.enabled || !fb_overlay_layout_same(&fOverlay.target_layout[target], &fOverlay.layout))) {
 		fOverlay.restore[target] = true;
 	}
-	capture = fOverlay.restore[target] ? &fOverlay.target_layout[target] : &fOverlay.layout;
+	/* Restore stale overlay pixels on the off-screen target before layers draw so the mirror can track the new layout directly. */
+	if (fOverlay.restore[target]) {
+		if (fOverlay.valid[target] && fBase != NULL) {
+			fb_overlay_restore_buffer(fBase, fRowBytes, &fOverlay.target_layout[target], fOverlay.shadow[target]);
+		}
+		fOverlay.restore[target] = false;
+		fOverlay.drawn[target] = false;
+		fOverlay.valid[target] = false;
+	}
+	if (!fOverlay.enabled) {
+		fOverlay.mirror.pixels = NULL;
+		return;
+	}
 	fOverlay.mirror.pixels = fOverlay.shadow[target];
-	fOverlay.mirror.x0 = (int32_t)capture->x0;
-	fOverlay.mirror.y0 = (int32_t)capture->y0;
-	fOverlay.mirror.width = capture->width;
-	fOverlay.mirror.height = capture->height;
+	fOverlay.mirror.x0 = (int32_t)fOverlay.layout.x0;
+	fOverlay.mirror.y0 = (int32_t)fOverlay.layout.y0;
+	fOverlay.mirror.width = fOverlay.layout.width;
+	fOverlay.mirror.height = fOverlay.layout.height;
 }
 
 struct fb_pixel_mirror *
 IOMobileFramebuffer::overlayMirror(void)
 {
-	return fOverlay.prepared && fOverlay.mirror.pixels != NULL &&
-	       (fOverlay.enabled || fOverlay.restore[0] || fOverlay.restore[1]) ? &fOverlay.mirror : NULL;
+	return fOverlay.prepared && fOverlay.enabled && fOverlay.mirror.pixels != NULL ? &fOverlay.mirror : NULL;
+}
+
+void
+IOMobileFramebuffer::overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+	if (!fOverlay.prepared || !fOverlay.enabled || fOverlay.mirror.pixels == NULL) {
+		return;
+	}
+	if (x0 <= fOverlay.mirror.x0 && y0 <= fOverlay.mirror.y0 &&
+	    x1 >= fOverlay.mirror.x0 + (int32_t)fOverlay.mirror.width &&
+	    y1 >= fOverlay.mirror.y0 + (int32_t)fOverlay.mirror.height) {
+		fOverlay.valid[fb_overlay_target()] = true;
+	}
 }
 
 void
 IOMobileFramebuffer::overlayNoteFrame(uint32_t microseconds, uint64_t frame_at)
 {
-	if (microseconds > 1000000) {
-		microseconds = 1000000;
-	}
-	fb_overlay_frame_record(fOverlay.frame_us, &fOverlay.frame_next, &fOverlay.frame_count,
-	    &fOverlay.frame_pause_streak, microseconds);
-	fOverlay.last_frame_at = frame_at;
+	fb_overlay_frame_record(&fOverlay.frames, microseconds, micros(frame_at));
 }
 
 static void
@@ -179,9 +207,12 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
 	uint32_t cpu_mhz[2], changes;
 	int32_t cpu_tenths[2], gpu_tenths;
 
-	fOverlay.motion_orientation = fb_overlay_motion_orientation(&fOverlay);
 	if (fOverlay.sample_at != 0 && now - fOverlay.sample_at < fOverlay.sample_period) {
 		return;
+	}
+	/* Only poll the accelerometer fallback at the 250 ms cadence and only when orientd is absent or stale. */
+	if (fOverlay.interface_at == 0 || now - fOverlay.interface_at >= fOverlay.orientation_timeout) {
+		fOverlay.motion_orientation = fb_overlay_motion_orientation(&fOverlay);
 	}
 	if (fOverlay.sample_at == 0) {
 		fb_overlay_prime_counters(&fOverlay);
@@ -209,7 +240,7 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
 			continue;
 		}
 		if (fOverlay.cpu_idle_valid[cpu]) {
-			uint64_t idle_span = idle - fOverlay.cpu_idle[cpu];
+			uint64_t idle_span = idle >= fOverlay.cpu_idle[cpu] ? idle - fOverlay.cpu_idle[cpu] : 0;
 
 			if (idle_span > span) {
 				idle_span = span;
@@ -258,13 +289,7 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
 	metrics->mem_used_mb = (uint32_t)(memory_used >> 20);
 	metrics->mem_pct = memory_total != 0 ? (uint32_t)(memory_used * 100 / memory_total) : 0;
 
-	if (fOverlay.last_frame_at != 0 && now >= fOverlay.last_frame_at &&
-	    now - fOverlay.last_frame_at > fOverlay.frame_stale) {
-		fOverlay.frame_next = 0;
-		fOverlay.frame_count = 0;
-		fOverlay.frame_pause_streak = 0;
-	}
-	metrics->fps_x100 = fb_overlay_fps_x100(fOverlay.frame_us, fOverlay.frame_count);
+	metrics->fps_x100 = fb_overlay_fps_window_x100(&fOverlay.frames, micros(now));
 	fOverlay.fps_history[fOverlay.fps_history_next] = metrics->fps_x100;
 	fOverlay.fps_history_next = (fOverlay.fps_history_next + 1) % FB_OVERLAY_FRAMES;
 	if (fOverlay.fps_history_count < FB_OVERLAY_FRAMES) {
@@ -303,34 +328,17 @@ IOMobileFramebuffer::overlayAfterLayers(void)
 {
 	struct fb_overlay_render_input input;
 	const struct fb_overlay_layout *layout;
+	uint32_t rowbuf[FB_OVERLAY_WIDTH];
 	unsigned target;
 
-	if (!fOverlay.prepared) {
+	if (!fOverlay.prepared || !fOverlay.enabled || dpuScale.active) {
+		return;
+	}
+	/* Never force a flip on an unchanged frame: the off-screen target still holds the prior frame. */
+	if (flip.ready && !flip.drew) {
 		return;
 	}
 	target = fb_overlay_target();
-	if (fOverlay.restore[target]) {
-		const struct fb_overlay_layout *old = &fOverlay.target_layout[target];
-
-		if (fOverlay.valid[target]) {
-			int32_t rows0 = (int32_t)old->y0;
-			int32_t rows1 = (int32_t)(old->y0 + old->height);
-
-			for (uint32_t row = 0; row < old->height; row++) {
-				uint32_t * scanout = (uint32_t *)(fBase + (old->y0 + row) * fRowBytes) + old->x0;
-
-				memcpy(scanout, fOverlay.shadow[target] + row * old->width,
-				    old->width * sizeof(uint32_t));
-			}
-			flip_band(&rows0, &rows1, rows0, rows1);
-		}
-		fOverlay.restore[target] = false;
-		fOverlay.drawn[target] = false;
-		fOverlay.valid[target] = false;
-	}
-	if (!fOverlay.enabled) {
-		return;
-	}
 	overlaySample(mach_absolute_time());
 	layout = &fOverlay.layout;
 	if (!fOverlay.valid[target]) {
@@ -368,15 +376,8 @@ IOMobileFramebuffer::overlayAfterLayers(void)
 		const uint32_t * under = fOverlay.shadow[target] + row * layout->width;
 		const uint32_t * over = panel_pixels + row * layout->width;
 
-		for (uint32_t column = 0; column < layout->width; column++) {
-			scanout[column] = fb_pixel_src_over_opaque(under[column], over[column]);
-		}
-	}
-	{
-		int32_t rows0 = (int32_t)layout->y0;
-		int32_t rows1 = (int32_t)(layout->y0 + layout->height);
-
-		flip_band(&rows0, &rows1, rows0, rows1);
+		fb_pixel_src_over_opaque_row(rowbuf, under, over, layout->width);
+		memcpy(scanout, rowbuf, layout->width * sizeof(uint32_t));
 	}
 	fOverlay.target_layout[target] = *layout;
 	fOverlay.drawn[target] = true;
@@ -395,10 +396,27 @@ IOMobileFramebuffer::overlaySetEnabled(bool enabled)
 	}
 	fOverlay.enabled = enabled;
 	if (enabled) {
+		fOverlay.restore[0] = fOverlay.restore[1] = false;
+		fOverlay.valid[0] = fOverlay.valid[1] = false;
 		fOverlay.generation++;
 	} else {
-		for (unsigned target = 0; target < 2; target++) {
-			fOverlay.restore[target] = fOverlay.drawn[target];
+		unsigned shown = flip.ready ? (unsigned)flip.shown : 0;
+		uint8_t *shown_base = flip.ready ? flip.va[shown] : fBase;
+
+		/* Restore the currently scanned-out buffer in place so disabling takes effect immediately even when idle. */
+		if (shown_base != NULL && fOverlay.drawn[shown] && fOverlay.valid[shown]) {
+			fb_overlay_restore_buffer(shown_base, fRowBytes, &fOverlay.target_layout[shown], fOverlay.shadow[shown]);
+			fOverlay.drawn[shown] = false;
+			fOverlay.valid[shown] = false;
+			fOverlay.restore[shown] = false;
+		} else {
+			fOverlay.restore[shown] = fOverlay.drawn[shown];
+		}
+		if (flip.ready) {
+			unsigned other = shown ^ 1;
+			fOverlay.restore[other] = fOverlay.drawn[other];
+		} else {
+			fOverlay.restore[1] = false;
 		}
 	}
 }

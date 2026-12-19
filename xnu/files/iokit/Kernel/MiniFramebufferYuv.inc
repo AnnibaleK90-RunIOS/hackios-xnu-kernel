@@ -140,7 +140,15 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 		const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
 		const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
+		uint32_t * mrow = NULL;
+		int32_t mx0 = 0, mx1 = 0;
 
+		if (mirror != NULL && mirror->pixels != NULL &&
+		    y >= mirror->y0 && y < mirror->y0 + (int32_t) mirror->height) {
+			mx0 = mirror->x0;
+			mx1 = mirror->x0 + (int32_t) mirror->width;
+			mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
+		}
 		for (int32_t x = cx0; x < cx1; x++) {
 			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
 			if (sxCol >= v->yW) {
@@ -153,8 +161,11 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 			uint8_t y8 = yPtr[sxCol];
 			uint8_t cb8 = uvPtr[uvCol * 2u];
 			uint8_t cr8 = uvPtr[uvCol * 2u + 1u];
-			to[x] = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
-			fb_pixel_mirror_store(mirror, x, y, to[x]);
+			uint32_t px = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
+			to[x] = px;
+			if (mrow != NULL && x >= mx0 && x < mx1) {
+				mrow[x - mx0] = px;
+			}
 		}
 	}
 	return true;
@@ -221,7 +232,15 @@ fbCompositeOverRectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint3
 		}
 		const uint32_t * from = (const uint32_t *) (srcBase + (size_t) syRow * srcRowBytes);
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
+		uint32_t * mrow = NULL;
+		int32_t mx0 = 0, mx1 = 0;
 
+		if (mirror != NULL && mirror->pixels != NULL &&
+		    y >= mirror->y0 && y < mirror->y0 + (int32_t) mirror->height) {
+			mx0 = mirror->x0;
+			mx1 = mirror->x0 + (int32_t) mirror->width;
+			mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
+		}
 		for (int32_t x = cx0; x < cx1; x++) {
 			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
 			if (sxCol >= srcW) {
@@ -239,8 +258,11 @@ fbCompositeOverRectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint3
 				continue;
 			}
 			uint32_t sa = sp >> 24;
-			to[x] = (sa == 255u) ? sp : fb_pixel_src_over(to[x], sp);
-			fb_pixel_mirror_store(mirror, x, y, to[x]);
+			uint32_t out_px = (sa == 255u) ? sp : fb_pixel_src_over(to[x], sp);
+			to[x] = out_px;
+			if (mrow != NULL && x >= mx0 && x < mx1) {
+				mrow[x - mx0] = out_px;
+			}
 		}
 	}
 	return true;
@@ -346,6 +368,11 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 	}
 	if (fbDrawYuv420RectMirror(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view, sx, sy, sw, sh, px0, py0, px1, py1,
 	    overlayMirror())) {
+		if (clearBg && (px0 > 0 || py0 > 0 || px1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
+			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+		} else {
+			overlayMarkMirrorValid(px0, py0, px1, py1);
+		}
 		fIslandFresh = fIslandFresh || (clearBg && islandCovers(px0, py0, px1, py1));
 		flip_whole();
 		fAllChangedSeq = ++fRowSeq;
@@ -414,6 +441,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);
 			}
 			fb_pixel_mirror_clear(overlayMirror(), 0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
 			flip_whole();
 			fAllChangedSeq = ++fRowSeq;
 			fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;

@@ -375,6 +375,7 @@ public:
 	void overlayStart(void);
 	void overlayPrepareMirror(void);
 	struct fb_pixel_mirror * overlayMirror(void);
+	void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void overlayNoteFrame(uint32_t microseconds, uint64_t frame_at);
 	void overlaySample(uint64_t now);
 	void overlayAfterLayers(void);

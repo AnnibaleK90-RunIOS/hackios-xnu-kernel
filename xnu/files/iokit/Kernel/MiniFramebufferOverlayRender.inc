@@ -246,26 +246,6 @@ fb_overlay_text(uint32_t *out, uint32_t width, uint32_t height,
 }
 
 static uint32_t
-fb_overlay_fps_x100(const uint32_t *intervals, uint32_t count)
-{
-	uint64_t total = 0;
-	uint32_t mean_us;
-
-	if (count == 0 || count > FB_OVERLAY_RENDER_FRAMES) {
-		return 0;
-	}
-	for (uint32_t index = 0; index < count; index++) {
-		total += intervals[index];
-	}
-	mean_us = (uint32_t)(total / count);
-	if (mean_us == 0) {
-		return 0;
-	}
-	uint64_t fps = 100000000ull / mean_us;
-	return fps > 99900 ? 99900 : (uint32_t)fps;
-}
-
-static uint32_t
 fb_overlay_load_rgb(uint32_t percent)
 {
 	if (percent >= 90) {
@@ -280,10 +260,10 @@ fb_overlay_load_rgb(uint32_t percent)
 static uint32_t
 fb_overlay_chart_rgb(uint32_t fps_x100)
 {
-	if (fps_x100 < 7500) {
+	if (fps_x100 < 4500) {
 		return 0xff6b5f;
 	}
-	if (fps_x100 < 10500) {
+	if (fps_x100 < 8500) {
 		return 0xffc95c;
 	}
 	return 0x76e39b;
@@ -338,9 +318,10 @@ fb_overlay_render_chart(uint32_t *out, uint32_t width, uint32_t height,
 
 	fb_overlay_fill_round(out, width, height, x, y, w, h, 6,
 	    fb_overlay_premultiply(0x26313f, 125));
+	/* Reference lines at 30, 60 and 90 fps across the 0..120 fps range. */
 	for (index = 0; index < 3; index++) {
-		uint32_t fraction = index == 0 ? 6000 : index == 1 ? 9000 : 12000;
-		int32_t gy = y + h - 3 - (int32_t)(((fraction - 6000) * (uint32_t)(h - 5)) / 6000);
+		uint32_t ref_fps = (index + 1u) * 3000u;
+		int32_t gy = y + h - 3 - (int32_t)((ref_fps * (uint32_t)(h - 5)) / 12000u);
 		int32_t dot;
 
 		for (dot = x + 5; dot < x + w - 5; dot += 5) {
@@ -361,15 +342,51 @@ fb_overlay_render_chart(uint32_t *out, uint32_t width, uint32_t height,
 		int32_t bx = x + 6 + (int32_t)(slot * inner_w / FB_OVERLAY_RENDER_FRAMES);
 		int32_t step = (int32_t)(inner_w / FB_OVERLAY_RENDER_FRAMES);
 		int32_t bar_w = step > 4 ? step - 3 : step - 1;
-		uint32_t clamped = fps < 6000 ? 6000 : fps > 12000 ? 12000 : fps;
-		int32_t bar_h = 2 + (int32_t)(((clamped - 6000) * (uint32_t)(h - 5)) / 6000);
+		uint32_t clamped = fps > 12000u ? 12000u : fps;
+		int32_t bar_h = fps == 0 ? 1 : 2 + (int32_t)((clamped * (uint32_t)(h - 5)) / 12000u);
 
 		if (bar_w < 1) {
 			bar_w = 1;
 		}
 		fb_overlay_fill_rect(out, width, height,
 		    bx, y + h - 2 - bar_h, bar_w, bar_h,
-		    fb_overlay_premultiply(fb_overlay_chart_rgb(fps), 245));
+		    fb_overlay_premultiply(fps == 0 ? 0x526070 : fb_overlay_chart_rgb(fps), fps == 0 ? 140 : 245));
+	}
+}
+
+static void
+fb_overlay_render_card_bg(uint32_t *out, uint32_t width, uint32_t height)
+{
+	const int32_t w = (int32_t)width, h = (int32_t)height, r = 16;
+	const uint32_t base_px = fb_overlay_premultiply(0x060a12, 176);
+	const uint32_t top_px = fb_pixel_src_over(base_px, fb_overlay_premultiply(0xffffff, 8));
+	const uint32_t border_px = fb_overlay_premultiply(0x91a8bf, 105);
+
+	memset(out, 0, width * height * sizeof(*out));
+	for (int32_t y = 0; y < h; y++) {
+		uint32_t *row = out + (uint32_t)y * width;
+		uint32_t fill = y < h / 2 ? top_px : base_px;
+
+		if (y >= r && y < h - r) {
+			row[0] = border_px;
+			for (int32_t x = 1; x < w - 1; x++) {
+				row[x] = fill;
+			}
+			row[w - 1] = border_px;
+			continue;
+		}
+		for (int32_t x = 0; x < w; x++) {
+			if (x >= r && x < w - r) {
+				row[x] = (y == 0 || y == h - 1) ? border_px : fill;
+				continue;
+			}
+			if (!fb_overlay_inside_round(x, y, w, h, r)) {
+				continue;
+			}
+			bool inner = x >= 1 && y >= 1 &&
+			    fb_overlay_inside_round(x - 1, y - 1, w - 2, h - 2, r - 1);
+			row[x] = inner ? fill : border_px;
+		}
 	}
 }
 
@@ -380,32 +397,11 @@ fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
 	char fps_text[12], temp_text[32], line[16], detail[16];
 	char cpu_temp[8], gpu_temp[8], battery_temp[8];
 	static const int32_t columns[3] = { 18, 160, 302 };
-	int32_t x, y;
 
 	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_HEIGHT) {
 		return;
 	}
-	memset(out, 0, width * height * sizeof(*out));
-	for (y = 0; y < (int32_t)height; y++) {
-		for (x = 0; x < (int32_t)width; x++) {
-			bool outer = fb_overlay_inside_round(x, y, (int32_t)width, (int32_t)height, 16);
-			bool inner = x >= 1 && y >= 1 &&
-			    fb_overlay_inside_round(x - 1, y - 1, (int32_t)width - 2, (int32_t)height - 2, 15);
-			uint32_t pixel;
-
-			if (!outer) {
-				continue;
-			}
-			pixel = fb_overlay_premultiply(0x060a12, 176);
-			if (y < (int32_t)height / 2) {
-				pixel = fb_pixel_src_over(pixel, fb_overlay_premultiply(0xffffff, 8));
-			}
-			if (!inner) {
-				pixel = fb_overlay_premultiply(0x91a8bf, 105);
-			}
-			out[(uint32_t)y * width + (uint32_t)x] = pixel;
-		}
-	}
+	fb_overlay_render_card_bg(out, width, height);
 
 	snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50) / 100);
 	fb_overlay_text(out, width, height, 18, 9, 2, "FPS", 0x8da0b5, 235);

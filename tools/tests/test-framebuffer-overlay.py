@@ -23,50 +23,102 @@ static uint32_t channel(uint32_t px, unsigned shift) {
 }
 
 static void test_frame_stats(void) {
-    uint32_t intervals[] = { 8000, 10000, 12000, 40000 };
-    uint32_t fps;
+    struct fb_overlay_frame_ring ring = {};
+    uint64_t t = 1000000ull;
 
-    fps = fb_overlay_fps_x100(intervals, 4);
-    assert(fps == 5714);
-    assert(fb_overlay_fps_x100(intervals, 0) == 0);
-    assert(fb_overlay_frame_interval_live(89999));
-    assert(!fb_overlay_frame_interval_live(90000));
+    assert(fb_overlay_fps_window_x100(&ring, t) == 0);
+    assert(fb_overlay_frame_interval_live(8333));
+    assert(fb_overlay_frame_interval_live(120000));
+    assert(fb_overlay_frame_interval_live(249999));
+    assert(!fb_overlay_frame_interval_live(250000));
     assert(!fb_overlay_frame_interval_live(0));
+
+    /* 120 fps steady burst over 500 ms */
+    for (unsigned i = 0; i < 60; i++) {
+        t += 8333;
+        fb_overlay_frame_record(&ring, 8333, t);
+    }
+    uint32_t fps120 = fb_overlay_fps_window_x100(&ring, t);
+    assert(fps120 >= 11990 && fps120 <= 12010);
+
+    /* Stale after > 500 ms with no new frame */
+    assert(fb_overlay_fps_window_x100(&ring, t + 500001) == 0);
 }
 
-static void test_frame_pause_recording(void) {
-    uint32_t intervals[FB_OVERLAY_FRAMES] = {};
-    uint32_t next = 0, count = 0, pauses = 0;
+static void test_frame_window_and_pauses(void) {
+    struct fb_overlay_frame_ring ring = {};
+    uint64_t t = 2000000ull;
 
-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 8000);
-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 90000);
-    assert(count == 1 && pauses == 1);
-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 8000);
-    assert(count == 2 && pauses == 0);
-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 90000);
-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 100000);
-    assert(count == 1 && pauses == 2 && next == 1 && intervals[0] == 100000);
-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 100000);
-    assert(count == 2 && pauses == 3);
-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 8000);
-    assert(count == 3 && pauses == 0);
+    /* 10 fps sustained (100 ms intervals) stays accurately reported as 10 fps */
+    for (unsigned i = 0; i < 10; i++) {
+        t += 100000;
+        fb_overlay_frame_record(&ring, 100000, t);
+    }
+    assert(fb_overlay_fps_window_x100(&ring, t) == 1000);
+
+    /* Switching from 10 fps to 120 fps recovers completely within 500 ms (no 4.8 s tail) */
+    for (unsigned i = 0; i < 61; i++) {
+        t += 8333;
+        fb_overlay_frame_record(&ring, 8333, t);
+    }
+    uint32_t recovered = fb_overlay_fps_window_x100(&ring, t);
+    assert(recovered >= 11990 && recovered <= 12010);
+
+    /* Single 120 ms hitch during 30 fps gameplay IS counted (not silently hidden) */
+    memset(&ring, 0, sizeof(ring));
+    t = 5000000ull;
+    for (unsigned i = 0; i < 12; i++) {
+        t += 33333;
+        fb_overlay_frame_record(&ring, 33333, t);
+    }
+    t += 120000;
+    fb_overlay_frame_record(&ring, 120000, t);
+    uint32_t with_hitch = fb_overlay_fps_window_x100(&ring, t);
+    assert(with_hitch > 2000 && with_hitch < 2700);
+
+    /* Single >= 250 ms idle gap starts a fresh gesture burst without dragging FPS down */
+    memset(&ring, 0, sizeof(ring));
+    t = 9000000ull;
+    fb_overlay_frame_record(&ring, 800000, t);
+    assert(ring.count == 0 && ring.pause_streak == 1);
+    t += 8333;
+    fb_overlay_frame_record(&ring, 8333, t);
+    assert(ring.count == 1 && ring.pause_streak == 0);
+    assert(fb_overlay_fps_window_x100(&ring, t) >= 11990);
+
+    /* Consecutive >= 250 ms intervals (sustained ~3.3 fps) report low rate via 1 s fallback window */
+    t += 300000;
+    fb_overlay_frame_record(&ring, 300000, t);
+    t += 300000;
+    fb_overlay_frame_record(&ring, 300000, t);
+    uint32_t slow = fb_overlay_fps_window_x100(&ring, t);
+    assert(slow >= 330 && slow <= 340);
 }
 
 static void test_opaque_blend(void) {
     uint32_t state = 0x12345678u;
+    uint32_t under[153], over[153], out[153];
 
     for (unsigned i = 0; i < 10000; i++) {
         state = state * 1664525u + 1013904223u;
         uint32_t dst = 0xff000000u | (state & 0xffffffu);
         state = state * 1664525u + 1013904223u;
         uint32_t src = state;
-        uint32_t alpha = src >> 24;
+        uint32_t alpha = (i % 17 == 0) ? 0u : (i % 19 == 0) ? 255u : (src >> 24);
         uint32_t r = ((src >> 16) & 0xffu) * alpha / 255u;
         uint32_t g = ((src >> 8) & 0xffu) * alpha / 255u;
         uint32_t b = (src & 0xffu) * alpha / 255u;
 
         src = (alpha << 24) | (r << 16) | (g << 8) | b;
         assert(fb_pixel_src_over_opaque(dst, src) == fb_pixel_src_over(dst, src));
+        if (i < 153) {
+            under[i] = dst;
+            over[i] = src;
+        }
+    }
+    fb_pixel_src_over_opaque_row(out, under, over, 153);
+    for (unsigned i = 0; i < 153; i++) {
+        assert(out[i] == fb_pixel_src_over(under[i], over[i]));
     }
 }
 
@@ -173,11 +225,20 @@ static void test_render(void) {
     assert(channel(pixels[0], 24) == 0);
     assert(channel(pixels[75 * FB_OVERLAY_RENDER_WIDTH + 220], 24) > 100);
     assert(count_where(pixels, 18, 8, 135, 50, false, false, true) > 80);
-    assert(count_where(pixels, 244, 16, 416, 56, true, false, false) > 40);
+    unsigned green_120 = count_where(pixels, 244, 16, 416, 56, true, false, false);
+    assert(green_120 > 120);
 
     fill_input(&input, 6000);
     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
-    assert(count_where(pixels, 244, 16, 416, 56, false, true, false) > 40);
+    unsigned yellow_60 = count_where(pixels, 244, 16, 416, 56, false, false, false);
+    assert(yellow_60 > 0);
+
+    fill_input(&input, 3000);
+    fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
+    unsigned red_30 = count_where(pixels, 244, 16, 416, 56, false, true, false);
+    assert(red_30 > 120);
+    /* 30 fps should occupy a clearly visible band (~1/4 height), far shorter than 120 fps */
+    assert(red_30 * 2 < green_120);
 
     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH - 1, FB_OVERLAY_RENDER_HEIGHT, &input);
     delete[] pixels;
@@ -185,7 +246,7 @@ static void test_render(void) {
 
 int main(void) {
     test_frame_stats();
-    test_frame_pause_recording();
+    test_frame_window_and_pauses();
     test_opaque_blend();
     test_mirror_clipping();
     test_layout_rotation();

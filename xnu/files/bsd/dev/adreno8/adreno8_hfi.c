@@ -194,7 +194,7 @@ adreno8_retire_note(const uint32_t *msg)
 	retired_by[bucket]++;
 	retired_count++;
 	retired_ticks += ticks;
-	adreno8_retired_total += ticks;
+	__atomic_fetch_add(&adreno8_retired_total, ticks, __ATOMIC_RELAXED);
 }
 
 /* What the notifications said since this was last asked (annibale_gpu_worked's contract). */

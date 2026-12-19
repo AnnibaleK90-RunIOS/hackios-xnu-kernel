@@ -37,12 +37,19 @@ fb_pixel_src_over(uint32_t dst, uint32_t src)
 }
 
 static inline uint32_t
+fb_div255_round(uint32_t x)
+{
+	uint32_t t = x + 128u;
+	return (t + (t >> 8)) >> 8;
+}
+
+static inline uint32_t
 fb_pixel_src_over_opaque(uint32_t dst, uint32_t src)
 {
 	uint32_t sa = src >> 24;
 
 	if (sa == 0u) {
-		return dst;
+		return dst | 0xff000000u;
 	}
 	if (sa == 255u) {
 		return src;
@@ -50,11 +57,51 @@ fb_pixel_src_over_opaque(uint32_t dst, uint32_t src)
 	uint32_t inverse = 255u - sa;
 	uint32_t sr = (src >> 16) & 0xffu, sg = (src >> 8) & 0xffu, sb = src & 0xffu;
 	uint32_t dr = (dst >> 16) & 0xffu, dg = (dst >> 8) & 0xffu, db = dst & 0xffu;
-	uint32_t outr = sr + (dr * inverse + 127u) / 255u;
-	uint32_t outg = sg + (dg * inverse + 127u) / 255u;
-	uint32_t outb = sb + (db * inverse + 127u) / 255u;
+	uint32_t outr = sr + fb_div255_round(dr * inverse);
+	uint32_t outg = sg + fb_div255_round(dg * inverse);
+	uint32_t outb = sb + fb_div255_round(db * inverse);
 
 	return outb | (outg << 8) | (outr << 16) | 0xff000000u;
+}
+
+typedef uint8_t  fb_ov_u8x16 __attribute__((vector_size(16)));
+typedef uint8_t  fb_ov_u8x8 __attribute__((vector_size(8)));
+typedef uint16_t fb_ov_u16x8 __attribute__((vector_size(16)));
+
+/* Premultiplied srcOver over an opaque row in ordinary memory; exact match for fb_pixel_src_over_opaque(). */
+static inline void
+fb_pixel_src_over_opaque_row(uint32_t * __restrict out, const uint32_t * __restrict under,
+    const uint32_t * __restrict over, uint32_t count)
+{
+	uint32_t i = 0;
+
+	for (; i + 4 <= count; i += 4) {
+		fb_ov_u8x16 dst, src;
+
+		__builtin_memcpy(&dst, under + i, sizeof(dst));
+		__builtin_memcpy(&src, over + i, sizeof(src));
+		fb_ov_u16x8 d_lo = __builtin_convertvector(__builtin_shufflevector(dst, dst, 0, 1, 2, 3, 4, 5, 6, 7), fb_ov_u16x8);
+		fb_ov_u16x8 d_hi = __builtin_convertvector(__builtin_shufflevector(dst, dst, 8, 9, 10, 11, 12, 13, 14, 15), fb_ov_u16x8);
+		fb_ov_u16x8 s_lo = __builtin_convertvector(__builtin_shufflevector(src, src, 0, 1, 2, 3, 4, 5, 6, 7), fb_ov_u16x8);
+		fb_ov_u16x8 s_hi = __builtin_convertvector(__builtin_shufflevector(src, src, 8, 9, 10, 11, 12, 13, 14, 15), fb_ov_u16x8);
+		fb_ov_u16x8 inv_lo = (fb_ov_u16x8){ 255, 255, 255, 255, 255, 255, 255, 255 } -
+		    __builtin_shufflevector(s_lo, s_lo, 3, 3, 3, 3, 7, 7, 7, 7);
+		fb_ov_u16x8 inv_hi = (fb_ov_u16x8){ 255, 255, 255, 255, 255, 255, 255, 255 } -
+		    __builtin_shufflevector(s_hi, s_hi, 3, 3, 3, 3, 7, 7, 7, 7);
+		fb_ov_u16x8 t_lo = d_lo * inv_lo + (fb_ov_u16x8){ 128, 128, 128, 128, 128, 128, 128, 128 };
+		fb_ov_u16x8 t_hi = d_hi * inv_hi + (fb_ov_u16x8){ 128, 128, 128, 128, 128, 128, 128, 128 };
+		fb_ov_u16x8 r_lo = s_lo + ((t_lo + (t_lo >> 8)) >> 8);
+		fb_ov_u16x8 r_hi = s_hi + ((t_hi + (t_hi >> 8)) >> 8);
+		fb_ov_u8x8 lo8 = __builtin_convertvector(r_lo, fb_ov_u8x8);
+		fb_ov_u8x8 hi8 = __builtin_convertvector(r_hi, fb_ov_u8x8);
+		fb_ov_u8x16 res = __builtin_shufflevector(lo8, hi8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) |
+		    (fb_ov_u8x16){ 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff };
+
+		__builtin_memcpy(out + i, &res, sizeof(res));
+	}
+	for (; i < count; i++) {
+		out[i] = fb_pixel_src_over_opaque(under[i], over[i]);
+	}
 }
 
 struct fb_pixel_mirror {

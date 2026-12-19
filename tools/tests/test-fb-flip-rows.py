@@ -9,6 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SCALE_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferScale.h"
 ISLAND_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferIsland.h"
+MIRROR_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferMirror.h"
 DPU_SCALE_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc"
 ROWS_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferRows.inc"
 FB_CPP = ROOT / "xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
@@ -34,6 +35,7 @@ FB_HARNESS = r"""
 #include <vector>
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferIsland.h"
+#include "MiniFramebufferMirror.h"
 
 #define FOURCC(a, b, c, d) (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
     ((uint32_t)(uint8_t)(c) << 8) | (uint32_t)(uint8_t)(d))
@@ -160,6 +162,17 @@ public:
     uint32_t *fIslandRow[8] = { NULL };
     struct fb_island_mask fIsland = {}, fIslandCopy = {};
     bool fIslandFresh = false;
+    struct fb_pixel_mirror *fTestMirror = NULL;
+    bool fTestMirrorValid = false;
+
+    struct fb_pixel_mirror *overlayMirror(void) { return fTestMirror; }
+    void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        if (fTestMirror != NULL && x0 <= fTestMirror->x0 && y0 <= fTestMirror->y0 &&
+            x1 >= fTestMirror->x0 + (int32_t)fTestMirror->width &&
+            y1 >= fTestMirror->y0 + (int32_t)fTestMirror->height) {
+            fTestMirrorValid = true;
+        }
+    }
 
     void islandMask(struct fb_island_mask *m, uint32_t gw, uint32_t gh);
     bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
@@ -836,6 +849,7 @@ def run_fb_case(rows_text: str, dpu_copy_text: str) -> subprocess.CompletedProce
         td = Path(tmp)
         (td / "MiniFramebufferScale.h").write_text(SCALE_H.read_text())
         (td / "MiniFramebufferIsland.h").write_text(ISLAND_H.read_text())
+        (td / "MiniFramebufferMirror.h").write_text(MIRROR_H.read_text())
         code = render_fb_harness(FB_HARNESS, rows_text, dpu_copy_text)
         src = td / "test_fb.cpp"
         exe = td / "test_fb"
