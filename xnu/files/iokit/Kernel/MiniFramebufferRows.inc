@@ -87,6 +87,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	bool is_l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');
+	struct fb_pixel_mirror * mirror = overlayMirror();
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -96,7 +97,9 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			continue;
 		}
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
-		out = fSingleLayer && islandRow != NULL && (uint32_t) (y - fIsland.y0) < (uint32_t) fIsland.h ? islandRow : to;
+		bool island_row = fSingleLayer && (uint32_t) (y - fIsland.y0) < (uint32_t) fIsland.h;
+		bool overlay_row = mirror != NULL && (uint32_t) (y - mirror->y0) < mirror->height;
+		out = islandRow != NULL && (island_row || overlay_row) ? islandRow : to;
 		if (job->unscaled) {
 			int32_t r = y - py0;
 
@@ -117,6 +120,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				fb_island_row(&fIsland, y, out, false);
 			}
 			if (out != to) {
+				fb_pixel_mirror_row(mirror, y, out + px0, px0, (uint32_t) sw);
 				memcpy(to + px0, out + px0, (size_t) sw * 4);
 			}
 			continue;
@@ -184,6 +188,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			fb_island_row(&fIsland, y, out, false);
 		}
 		if (out != to) {
+			fb_pixel_mirror_row(mirror, y, out + cx0, cx0, (uint32_t) (cx1 - cx0));
 			memcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);
 		}
 	}
@@ -713,8 +718,8 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 	}
 	filter = filter && fBlendRow != NULL;
-	/* a row each drawer makes the island's rows in (drawRows()); a drawer without one masks in place */
-	if (fSingleLayer && fIsland.h != 0 && fIslandRow[0] == NULL) {
+	/* a row each drawer makes the island's rows in (drawRows()); the overlay's mirror uses the same staging */
+	if (((fSingleLayer && fIsland.h != 0) || overlayMirror() != NULL) && fIslandRow[0] == NULL) {
 		for (unsigned i = 0; i < fThreads && i < 8; i++) {
 			fIslandRow[i] = IONew(uint32_t, fPanelWidth);
 		}
@@ -760,6 +765,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 				bzero(fBase + (size_t) y * fRowBytes + (size_t) cx1 * 4, (size_t) (fPanelWidth - cx1) * 4);
 			}
 		}
+		fb_pixel_mirror_clear(overlayMirror(), 0, 0, (int32_t) fPanelWidth, cy0);
+		fb_pixel_mirror_clear(overlayMirror(), 0, cy1, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+		fb_pixel_mirror_clear(overlayMirror(), 0, cy0, cx0, cy1);
+		fb_pixel_mirror_clear(overlayMirror(), cx1, cy0, (int32_t) fPanelWidth, cy1);
 		flip_whole();
 	}
 	/* which pixel of a source row each pixel of a panel row takes: worked out once per geometry */

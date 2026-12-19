@@ -94,9 +94,16 @@ struct annibale_motion_snapshot_v2 {
 #define ANNIBALE_SENSORS_GET_GYRO_V2   _IOR('S', 5, struct annibale_motion_snapshot_v2)
 
 #ifdef KERNEL
+#ifdef __cplusplus
+extern "C" {
+#endif
 void annibale_sensors_init(void);
 void annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
     uint32_t prox_raw, uint8_t prox_near, uint8_t source_flags);
+int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at);
+#ifdef __cplusplus
+}
+#endif
 #endif
 
 #endif /* _SYS_ANNIBALE_SENSORS_H_ */

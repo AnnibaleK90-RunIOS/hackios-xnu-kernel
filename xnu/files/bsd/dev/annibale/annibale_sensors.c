@@ -392,6 +392,23 @@ annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
 	lck_mtx_unlock(&sensors_lck);
 }
 
+int
+annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at)
+{
+	if (xyz == NULL || received_at == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || !ssc_accel.suid.valid || ssc_accel.sample.received_at == 0) {
+		lck_mtx_unlock(&sensors_lck);
+		return EAGAIN;
+	}
+	memcpy(xyz, ssc_accel.sample.sensor_xyz_milli, sizeof(int32_t) * 3);
+	*received_at = ssc_accel.sample.received_at;
+	lck_mtx_unlock(&sensors_lck);
+	return 0;
+}
+
 /* ---- sysctl handlers: kern.annibale.als_lux and kern.annibale.prox_near ---------------------- */
 
 static int

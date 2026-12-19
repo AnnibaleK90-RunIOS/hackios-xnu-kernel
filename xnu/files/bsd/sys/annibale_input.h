@@ -86,6 +86,7 @@ void annibale_net_init(void);            /* en0, if there is something to carry 
 void annibale_bt_probe_init(void);       /* boot-arg bt_probe=1: the control sockets BlueTool looks for, answered with a log only */
 void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor, 2 a report, 3 the ceiling (bsd/dev/annibale_cpufreq.c) */
 void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
+void annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]); /* current cluster clocks and sensor maxima; 0/-10000 unknown */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */
 uint64_t annibale_cpufreq_touched(void);        /* mach_absolute_time() of the last touch, 0 for none */
 void AnnibaleGPUIdleSpeed(void);                /* iokit/Kernel/AnnibaleGPU.cpp: lowers an idle A830's speed vote */
@@ -139,6 +140,7 @@ uint32_t annibale_gpu_retired(void);
 uint32_t annibale_gpu_retired_for(uint32_t fence);
 bool annibale_gpu_progress(uint64_t *sig);
 void annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+void annibale_gpu_busy_total(uint64_t *microseconds);          /* cumulative GPU-active time; does not reset */
 void annibale_gpu_speed(uint32_t *mhz, uint32_t *changes);      /* the A830's speed and its changes; 0 and 0 elsewhere */
 void annibale_gpu_report(const char *why);
 bool annibale_gpu_recover(void);

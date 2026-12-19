@@ -1041,6 +1041,18 @@ static struct sched_perfcontrol_callbacks annibale_perfctl_cbs = {
 	.state_update = perfctl_state_update,
 };
 
+/* The current clocks and sensor maxima for the framebuffer performance overlay; reads race the governor by a word at worst. */
+void
+annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2])
+{
+	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+		const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
+
+		mhz[d] = pd->ours && pd->known ? (pd->khz[pd->now] + 500) / 1000 : 0;
+		tenths[d] = pd->ours && pd->known ? pd->prev : NO_READING;
+	}
+}
+
 /* A touch (annibale_input.c's touch_post()): the governor raises the level now rather than at its next tick. */
 void
 annibale_cpufreq_touch(void)

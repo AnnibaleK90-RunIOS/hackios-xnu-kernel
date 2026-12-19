@@ -38,6 +38,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferSwap.h"
 #include "MiniFramebufferIsland.h"
+#include "MiniFramebufferOverlay.h"
 
 static inline uint64_t
 micros(uint64_t absolute)
@@ -367,9 +368,18 @@ public:
 	uint64_t        fZeroSwapSilentUntil;   /* show(): a zero-swap line was written, nothing more of it until then */
 	struct fb_island_mask fIsland, fIslandCopy;     /* the resting island on the panel; on the copy fb_dpu_scale scales */
 	bool            fIslandFresh;           /* the island's rows drawn this frame by other than drawRows(), not black yet */
+	struct fb_overlay_state fOverlay;       /* fb_overlay=1: the performance monitor */
 	void islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh);
 	bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void islandPanel(void);
+	void overlayStart(void);
+	void overlayPrepareMirror(void);
+	struct fb_pixel_mirror * overlayMirror(void);
+	void overlayNoteFrame(uint32_t microseconds, uint64_t frame_at);
+	void overlaySample(uint64_t now);
+	void overlayAfterLayers(void);
+	void overlaySetEnabled(bool enabled);
+	void overlaySetInterfaceOrientation(uint32_t orientation);
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	/* CoreBrightness's IOMFBBrightnessLevel goes to the backlight; anything else is refused, as without this */
@@ -547,6 +557,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	islandMask(&fIsland, fPanelWidth, fPanelHeight);
+	overlayStart();
 	IOLog("MiniIOMobileFramebuffer: resting island black on the panel at %d,%d, %dx%d\n", fIsland.x0, fIsland.y0, fIsland.w,
 	    fIsland.h);
 	fDiff = gDiff != 0;
@@ -596,6 +607,7 @@ IOMobileFramebuffer::defaultSurface(void)
 	return fDefaultSurface;
 }
 
+#include "MiniFramebufferOverlay.inc"
 #include "MiniFramebufferRows.inc"
 #include "MiniFramebufferYuv.inc"
 
@@ -708,12 +720,15 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 		if (fLastFrame != 0) {
 			uint32_t refreshes = has_latch ? latch_frame - fLastFrameRefresh : 0;
 			bool counted = fLastFrameRefresh != 0 && refreshes > 0 && refreshes <= 240;
+			uint64_t interval_ns;
 
 			if (counted) {
 				nanos = (uint64_t) refreshes * NSEC_PER_SEC / refreshHz();
 			} else {
 				absolutetime_to_nanoseconds(frame_at - fLastFrame, &nanos);
 			}
+			interval_ns = nanos;
+			overlayNoteFrame((uint32_t) (interval_ns / NSEC_PER_USEC), frame_at);
 			nanos /= NSEC_PER_MSEC;
 			if (nanos >= FRAME_PAUSE) {
 				fFramePauses++;
@@ -840,6 +855,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	RowTiming row_timing = {};
 	source_begin = source_tl ? mach_absolute_time() : 0;
 	showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL);
+	overlayAfterLayers();
 	source_end = source_tl ? mach_absolute_time() : 0;
 	drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
 	flip_present(swap_id);
@@ -1114,77 +1130,4 @@ public:
 
 #include "MiniFramebufferUserClient.inc"
 
-SYSCTL_DECL(_kern_annibale);
-
-static int
-fb_display_activity SYSCTL_HANDLER_ARGS
-{
-	char text[320];
-	uint32_t gdsc = 0, ahb = 0, mdp = 0, frames = 0, tear = 0, autorefresh = 0;
-	bool readable = false;
-	uint32_t intf = __atomic_load_n(&gFBIdleProbeIntf, __ATOMIC_ACQUIRE);
-
-	if (intf != 0) {
-		gdsc = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_GDSCR);
-		ahb = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_AHB_CBCR);
-		mdp = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_MDP_CBCR);
-		/* MDSS register reads require a powered domain and running register clocks. */
-		if (flip.mdss != 0 && intf >= 1 && intf <= 2 &&
-		    (gdsc >> 31) != 0 && ((ahb | mdp) >> 31) == 0) {
-			uint32_t base = FLIP_INTF(intf);
-			frames = flip_rd(base + FLIP_INTF_FRAME_COUNT);
-			tear = flip_rd(base + FLIP_INTF_TEAR_COUNT);
-			autorefresh = flip_rd(base + FLIP_INTF_AUTOREFRESH);
-			readable = true;
-		}
-	}
-	int n = snprintf(text, sizeof(text), "vsync_ticks=%llu vsync_sent=%llu dcs_mode=%u brightness_requested=%u brightness_sent=%u",
-	    (unsigned long long)__atomic_load_n(&gFBVSyncTicks, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&gFBVSyncNotifications, __ATOMIC_RELAXED), gDcs,
-	    MiniIOMobileFramebufferDCSWanted(), __atomic_load_n(&dcs.sent, __ATOMIC_RELAXED));
-	if (n < 0 || (size_t)n >= sizeof(text)) {
-		return EOVERFLOW;
-	}
-	int m = snprintf(text + n, sizeof(text) - (size_t)n,
-	    " mdss_readable=%u intf=%u gdsc=%u ahb=%u mdp=%u frames=%u tear=%u autorefresh=%u",
-	    (unsigned)readable, intf, gdsc, ahb, mdp, frames, tear, autorefresh);
-	if (m < 0 || (size_t)m >= sizeof(text) - (size_t)n) {
-		return EOVERFLOW;
-	}
-	return SYSCTL_OUT(req, text, (size_t)n + (size_t)m + 1);
-}
-
-SYSCTL_PROC(_kern_annibale, OID_AUTO, display_activity, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, fb_display_activity, "A", "Framebuffer notifications and DCS brightness values");
-
-static int
-fb_autorefresh_probe SYSCTL_HANDLER_ARGS
-{
-	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
-	if (error != 0 || !changed) {
-		return error;
-	}
-	if (value < 1 || value > 4) {
-		return EINVAL;
-	}
-	IOMobileFramebuffer *owner = gFBInstance;
-	if (gFBIdleProbe != 2 || owner == NULL || dcs.lock == NULL) {
-		return ENOTSUP;
-	}
-	IOLockLock(owner->fLock);
-	IOLockLock(dcs.lock);
-	if (value == 4) {
-		error = flip_resume_probe_locked("manual", true) ? 0 : EIO;
-	} else {
-		static const unsigned pause_seconds[] = {0, 8, 80};
-		unsigned seconds = pause_seconds[value - 1];
-		error = seconds != 0 && !owner->fPowerOffRequested ? EBUSY : flip_probe_autorefresh(seconds);
-	}
-	IOLockUnlock(dcs.lock);
-	IOLockUnlock(owner->fLock);
-	return error;
-}
-
-SYSCTL_PROC(_kern_annibale, OID_AUTO, display_autorefresh_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, fb_autorefresh_probe, "I", "fb_idle_probe=2: 1 samples a short pause; 2 and 3 pause up to 8 and 80 seconds; 4 resumes");
+#include "MiniFramebufferSysctls.inc"
