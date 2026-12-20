@@ -85,6 +85,7 @@ struct bb_channel {
 struct bb_tx {
 	uint32_t slot, node, port, len, tries;
 	uint8_t cid, service;
+	int8_t mux;
 	uint64_t generation;
 	uint8_t *data;
 };
@@ -320,173 +321,9 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 	}
 	memcpy(copy, sdu, r.len);
 	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = {
-		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, bb_qmux.client[r.slot].generation, copy,
+		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service,
+		(int8_t)bbq_mux_client_index(&bb_qmux.client[r.slot]), bb_qmux.client[r.slot].generation, copy,
 	};
-}
-
-/*
- * BSP (0xe2) requests that make CommCenter reset the baseband when refused, answered the way the Coachz bridge does
- * (Trogdor-ipadOS, BSD-2-Clause, baseband/coachz_bb_data.h), with 23G90's activation layout (annibale_bb_activation.h): ChipInfo
- * 0xb001 gives the chip id and serial the BHI registers report; ActivationRegister 0xb00c is acknowledged and followed by an
- * activation indication, sent again when CommCenter's own reads of slot one's ICCID and IMSI come back; SetConfig 0xe00d is taken;
- * SendFile 0xa000 segments are acknowledged with the next segment number (TLV 0x40), and FileTransferStatus 0xa001 follows the
- * last one. The carrier files are Apple's; this modem keeps its own configuration, so they are dropped.
- */
-static uint32_t
-bb_tlv(uint8_t *out, uint8_t type, const uint8_t *value, uint32_t len)
-{
-	out[0] = type;
-	bbq_wr16(out + 1, len);
-	memcpy(out + 3, value, len);
-	return 3u + len;
-}
-
-/* The client that registered for the activation indication, and slot one's ICCID and IMSI as the card gave them (bb_lock held). */
-static struct {
-	bool extended;                          /* bb_sim_activation=1: the 23G90 additions (annibale_bb_activation.h) */
-	bool registered, iccid_known, imsi_known;
-	uint8_t channel, cid;
-	uint8_t iccid[BBA_ICCID_BYTES], imsi[BBA_IMSI_BYTES];
-	uint32_t sent;
-} bb_act;
-
-/* CommCenter's EF_ICCID and EF_IMSI reads in flight: the asking client and transaction, so the answer can be told apart. */
-static struct {
-	uint8_t used, qmux, cid;
-	uint16_t txn, file;
-} bb_sim_reads[8];
-static uint32_t bb_sim_next;
-
-static void
-bb_activation_indicate(void)
-{
-	uint8_t status[BBA_ACTIVATION_MAX];
-	uint32_t st, n;
-
-	if (!bb_act.registered) {
-		return;
-	}
-	st = bba_activation(status, sizeof(status), bb_act.extended, bb_act.iccid_known ? bb_act.iccid : BBQ_NULL,
-	    bb_act.imsi_known ? bb_act.imsi : BBQ_NULL);
-	n = bbq_service_message(BBQ_INDICATION, 0, BBA_ACTIVATION_REGISTER, BBA_SVC_BSP, bb_act.cid, 0, status, st, bb_out,
-	    sizeof(bb_out));
-	if (st != 0 && n != 0) {
-		bb_push(bb_act.channel, bb_out, n);
-		if (bb_act.sent++ < 8u) {
-			IOLog("annibale-bb: activation indication sent: activated%s, slot one ICCID %s, IMSI %s\n",
-			    bb_act.extended ? " with the 23G90 additions" : "", bb_act.iccid_known ? "included" : "not read yet",
-			    bb_act.imsi_known ? "included" : "not read yet");
-		}
-	}
-}
-
-/* A request the bridge forwards: an EF_ICCID or EF_IMSI read is remembered. */
-static void
-bb_sim_request(uint32_t qmux, const struct bbq_result &r, const uint8_t *sdu)
-{
-	uint32_t file = bb_act.extended && r.service == BBA_SVC_UIM ? bba_uim_read_file(sdu, r.len) : 0;
-
-	if (file == BBA_EF_ICCID || file == BBA_EF_IMSI) {
-		bb_sim_reads[bb_sim_next++ % 8u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, (uint16_t)bbq_rd16(sdu + 1), (uint16_t)file };
-	}
-}
-
-/* An answer from the modem: the content of a remembered read goes into the activation indication, which is sent again if it changed. */
-static void
-bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
-{
-	if (r.service != BBA_SVC_UIM || n < BBQ_SDU_HDR || sdu[0] != BBQ_RESPONSE) {
-		return;
-	}
-	for (auto &q : bb_sim_reads) {
-		uint8_t ef[16], value[BBA_ICCID_BYTES];
-		bool iccid = q.file == BBA_EF_ICCID;
-
-		if (!q.used || q.qmux != r.channel || q.cid != r.cid || q.txn != bbq_rd16(sdu + 1)) {
-			continue;
-		}
-		q.used = 0;
-		uint32_t len = bba_uim_read_content(sdu, n, ef, sizeof(ef));
-		if (iccid ? !bba_iccid_from_ef(ef, len, value) : !bba_imsi_from_ef(ef, len, value)) {
-			return;
-		}
-		uint8_t *have = iccid ? bb_act.iccid : bb_act.imsi;
-		bool *known = iccid ? &bb_act.iccid_known : &bb_act.imsi_known;
-		uint32_t size = iccid ? BBA_ICCID_BYTES : BBA_IMSI_BYTES;
-		if (*known && memcmp(value, have, size) == 0) {
-			return;
-		}
-		memcpy(have, value, size);
-		*known = true;
-		bb_activation_indicate();
-		return;
-	}
-}
-
-static bool
-bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
-{
-	uint8_t tlvs[32], status[32];
-	uint32_t t = 0, st = 0, indication = 0, n;
-	const uint8_t *v = BBQ_NULL;
-
-	if (r.service != BBA_SVC_BSP || r.len < BBQ_SDU_HDR) {
-		return false;
-	}
-	switch (r.message) {
-	case BBA_CHIP_INFO:
-		t = bba_chip_info(tlvs, sizeof(tlvs), bb_act.extended, BBB_MAV25_CHIP_ID, BBB_SERIAL);
-		break;
-	case BBA_ACTIVATION_REGISTER:
-		/* Answered below with no TLV; the indication goes after the answer. */
-		break;
-	case 0xe00du:
-		break;
-	case 0xa000u: {
-		uint32_t len = bbq_rd16(sdu + 5), off = BBQ_SDU_HDR;
-		while (off + 3u <= BBQ_SDU_HDR + len && off + 3u <= r.len) {
-			uint32_t size = bbq_rd16(sdu + off + 1);
-			if (sdu[off] == 0x01 && size >= 6u && off + 3u + size <= r.len) {
-				v = sdu + off + 3u;
-			}
-			off += 3u + size;
-		}
-		if (v == BBQ_NULL || bbq_rd16(v + 4) == 0 || bbq_rd16(v + 2) >= bbq_rd16(v + 4)) {
-			return false;
-		}
-		const uint8_t next[2] = { (uint8_t)(bbq_rd16(v + 2) + 1u), (uint8_t)((bbq_rd16(v + 2) + 1u) >> 8) };
-		t = bb_tlv(tlvs, 0x40, next, 2);
-		if (bbq_rd16(v + 2) + 1u == bbq_rd16(v + 4)) {
-			const uint8_t done[2] = { v[0], 0 }, subscription = 1;
-			st = bb_tlv(status, 0x01, done, 2);
-			st += bb_tlv(status + st, 0x10, &subscription, 1);
-			indication = 0xa001u;
-		}
-		break;
-	}
-	default:
-		return false;
-	}
-	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), r.message, r.service, r.cid, 0, tlvs, t, bb_out, sizeof(bb_out));
-	if (n != 0) {
-		bb_push(channel, bb_out, n);
-	}
-	if (indication != 0) {
-		n = bbq_service_message(BBQ_INDICATION, 0, indication, r.service, r.cid, 0, status, st, bb_out, sizeof(bb_out));
-		if (n != 0) {
-			bb_push(channel, bb_out, n);
-		}
-	}
-	if (r.message == BBA_ACTIVATION_REGISTER) {
-		bb_act.registered = true;
-		bb_act.channel = (uint8_t)channel;
-		bb_act.cid = (uint8_t)r.cid;
-		bb_activation_indicate();
-	}
-	bb_bsp_answers++;
-	bb_bsp_last = r.message;
-	IOLog("annibale-bb: BSP message 0x%x answered\n", r.message);
-	return true;
 }
 
 #include "AnnibaleBasebandPolicy.inc"
@@ -679,8 +516,8 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
-			if (r.service == 0x03u) {
-				bb_nas_serving(r.slot, sdu, (uint32_t)length);
+			if (r.service == BBQ_SERVICE_NAS) {
+				bb_nas_serving(bbq_mux_sub(m), r.slot, sdu, (uint32_t)length);
 			}
 		}
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
@@ -776,7 +613,7 @@ annibale_bb_poll(void)
 		}
 		tx = bb_txq[bb_tx_head];
 		live = bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation);
-		mux = bbq_mux_index(tx.service);
+		mux = tx.mux;
 		port = !live ? NULL : mux >= 0 ? bb_mux_port[mux] : bb_port[tx.slot];
 		IOLockUnlock(bb_lock);
 		if (live && port == NULL) {
@@ -840,7 +677,8 @@ annibale_bb_poll(void)
 				const uint8_t *profile = bbq_tlv(tx.data + BBQ_SDU_HDR, tx.len - BBQ_SDU_HDR, 0x31, &len);
 				IOLog("annibale-bb: WDS Start request cid=%u txn=%u mux=%u profile=%u known=%u reg=%u ps=%u rat=%u\n",
 				    tx.cid, bbq_rd16(tx.data + 1), bb_qmux.client[tx.slot].wds_mux_id,
-				    profile && len == 1 ? profile[0] : 0, bb_serving.known, bb_serving.reg, bb_serving.ps, bb_serving.rat);
+				    profile && len == 1 ? profile[0] : 0, bb_serving[0].known, bb_serving[0].reg,
+				    bb_serving[0].ps, bb_serving[0].rat);
 			}
 			pending = bb_pending_add(tx);
 			IOLockUnlock(bb_lock);
@@ -849,7 +687,7 @@ annibale_bb_poll(void)
 			/* The bridge's transaction goes out in place of the client's, which is put back after the send. */
 			txn = bbq_rd16(tx.data + 1);
 			IOLockLock(bb_lock);
-			mux_txn = bbq_mux_track(&bb_qmux, tx.slot, tx.generation, txn);
+			mux_txn = bbq_mux_track_port(&bb_qmux, (unsigned)mux, tx.slot, tx.generation, txn);
 			IOLockUnlock(bb_lock);
 			live = mux_txn != 0;
 			if (live) {
@@ -910,10 +748,12 @@ annibale_bb_modem_reset(void)
 	bb_act.registered = false;
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
-	memset(&bb_serving, 0, sizeof(bb_serving));
+	memset(bb_serving, 0, sizeof(bb_serving));
 	bb_appender.pdp_blocked_mask = 0;
-	bb_usage.want = false;
-	bb_usage.close = true;
+	for (unsigned sub = 0; sub < BBQ_NAS_SUBS; sub++) {
+		bb_usage[sub].want = false;
+		bb_usage[sub].close = true;
+	}
 	bb_mpss_stops++;
 	bb_recent_dump();
 	n = bbq_restart(&bb_qmux, bb_out, sizeof(bb_out));
@@ -955,11 +795,11 @@ annibale_bb_report(void)
 		const struct bbq_mux *x = &bb_qmux.mux[m];
 		clients = 0;
 		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-			clients += bb_qmux.client[i].state == BBQ_OPEN && bb_qmux.client[i].service == bbq_mux_service(m);
+			clients += bb_qmux.client[i].state == BBQ_OPEN && bbq_mux_client_index(&bb_qmux.client[i]) == (int)m;
 		}
-		IOLog("annibale-bb: shared port svc 0x%x %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "
-		    "given up %u\n", bbq_mux_service(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting, x->answered,
-		    x->indications, x->dropped, x->evicted);
+		IOLog("annibale-bb: shared port svc 0x%x sub %u %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "
+		    "given up %u\n", bbq_mux_service(m), bbq_mux_sub(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting,
+		    x->answered, x->indications, x->dropped, x->evicted);
 	}
 	IOLockUnlock(bb_lock);
 }
@@ -1183,14 +1023,15 @@ annibale_bb_sahara_status(char *text, unsigned size)
 	    "starts=%u start_errors=%u async_reads=%u sync_reads=%u completed=%u waiting=%u "
 	    "queued=%u rx_frames=%u rx_bytes=%u tx_frames=%u tx_bytes=%u dropped=%u read_errors=%u "
 	    "private=%u bsp_answers=%u bsp_last=0x%x unsupported=%u mux_dropped=%u mux_evicted=%u "
-	    "nas_reg=%d nas_radio=%u nas_changes=%u usage_requests=%u answered_here=%u mpss_stops=%u dms_mode=%d dms_sets=%u",
+	    "nas_reg=%d nas_radio=%u nas2_reg=%d nas2_radio=%u nas_changes=%u usage_requests=%u answered_here=%u mpss_stops=%u dms_mode=%d dms_sets=%u",
 	    bb_exec_stage, (unsigned)bb_sahara.state, ch->opens, ch->openers, ch->peak_openers,
 	    ch->start_calls, ch->start_errors, ch->reads_posted, ch->sync_reads, ch->reads_completed, ch->reads_waiting,
 	    ch->count, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->dropped,
 	    ch->rd_notopen + ch->rd_badarg + ch->rd_nores + ch->rd_vm + ch->rd_aborted,
 	    bb_qmux.private_requests, bb_bsp_answers, bb_bsp_last, bb_private_unsupported, mux_dropped, mux_evicted,
-	    bb_serving.known ? (int)bb_serving.reg : -1, bb_serving.rat, bb_serving_changes, bb_usage_requests, bb_answered_here,
-	    bb_mpss_stops, bb_dms_mode, bb_dms_sets);
+	    bb_serving[0].known ? (int)bb_serving[0].reg : -1, bb_serving[0].rat,
+	    bb_serving[1].known ? (int)bb_serving[1].reg : -1, bb_serving[1].rat, bb_serving_changes, bb_usage_requests,
+	    bb_answered_here, bb_mpss_stops, bb_dms_mode, bb_dms_sets);
 	IOLockUnlock(bb_lock);
 	return n;
 }

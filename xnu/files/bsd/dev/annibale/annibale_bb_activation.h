@@ -35,11 +35,13 @@
 #define BBA_CHIP_INFO                   0xb001u
 #define BBA_ACTIVATION_REGISTER         0xb00cu
 #define BBA_UIM_READ_TRANSPARENT        0x0020u
+#define BBA_UIM_STATUS_CHANGE_IND       0x0032u
 #define BBA_EF_ICCID                    0x2fe2u
 #define BBA_EF_IMSI                     0x6f07u
+#define BBA_SLOTS                       2u
 #define BBA_ICCID_BYTES                 10u
 #define BBA_IMSI_BYTES                  8u
-#define BBA_ACTIVATION_MAX              (6u * 4u + 3u + BBA_ICCID_BYTES + 3u + BBA_IMSI_BYTES)
+#define BBA_ACTIVATION_MAX              (7u * 4u + BBA_SLOTS * (3u + BBA_ICCID_BYTES + 3u + BBA_IMSI_BYTES))
 #define BBA_CHIP_INFO_MAX               (3u + 8u + 3u + 8u)
 
 /* One TLV at `out`, or 0 if it does not fit in `room`. */
@@ -60,13 +62,16 @@ bba_tlv(uint8_t *out, uint32_t room, uint8_t type, const uint8_t *value, uint32_
 
 /*
  * The TLVs of the activation indication. Without `extended`, the five iPadOS 17 ones (TLV 0x01, 0x4f, 0x50, 0x56, 0x57); with
- * it, the activation result (0x52) too, and slot one's ICCID and IMSI when known (the IMSI only with the ICCID). 0 if `room`
- * is short.
+ * it, the activation result (0x52) too, slot one's ICCID/IMSI (0x42/0x43) when known, and slot two's provisioned state (0x51=2)
+ * with its ICCID/IMSI (0x46/0x47, 23G90 libCommCenterMCommandDrivers.dylib 0x23e29db40/0x23e29db68/0x23e29dcac) when slot two's
+ * ICCID is known. 0 if `room` is short.
  */
 static inline uint32_t
-bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid, const uint8_t *imsi)
+bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid, const uint8_t *imsi,
+    const uint8_t *iccid2, const uint8_t *imsi2)
 {
 	static const uint8_t one[][2] = { { 0x01, 0 }, { 0x4f, 2 }, { 0x50, 2 }, { 0x56, 1 }, { 0x57, 1 }, { 0x52, 0 } };
+	static const uint8_t slot2_prov = 2;
 	uint32_t w = 0;
 
 	if (room < BBA_ACTIVATION_MAX) {
@@ -79,6 +84,13 @@ bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid,
 		w += bba_tlv(tlvs + w, room - w, 0x42, iccid, BBA_ICCID_BYTES);
 		if (imsi != BBQ_NULL) {
 			w += bba_tlv(tlvs + w, room - w, 0x43, imsi, BBA_IMSI_BYTES);
+		}
+	}
+	if (extended && iccid2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x51, &slot2_prov, 1);
+		w += bba_tlv(tlvs + w, room - w, 0x46, iccid2, BBA_ICCID_BYTES);
+		if (imsi2 != BBQ_NULL) {
+			w += bba_tlv(tlvs + w, room - w, 0x47, imsi2, BBA_IMSI_BYTES);
 		}
 	}
 	return w;
@@ -109,8 +121,9 @@ bba_chip_info(uint8_t *tlvs, uint32_t room, int extended, uint32_t chip, uint32_
 }
 
 /*
- * CommCenter reads EF_ICCID and EF_IMSI with UIM Read Transparent: TLV 0x02 {u16 file id, u8 path length, path}. The answer carries
- * TLV 0x11 {u16 content length, content}, stored as on the card (TS 31.102). The file a request reads, or 0.
+ * CommCenter reads EF_ICCID and EF_IMSI with UIM Read Transparent: TLV 0x01 {u8 session_type, u8 aid_len, aid} and
+ * TLV 0x02 {u16 file id, u8 path length, path}. The answer carries TLV 0x11 {u16 content length, content}, stored as on the card
+ * (TS 31.102). The file a request reads, or 0.
  */
 static inline uint32_t
 bba_uim_read_file(const uint8_t *sdu, uint32_t n)
@@ -124,6 +137,102 @@ bba_uim_read_file(const uint8_t *sdu, uint32_t n)
 	}
 	file = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &len);
 	return file != BBQ_NULL && len >= 3u ? bbq_rd16(file) : 0u;
+}
+
+/* Logical SIM slot (0 = slot 1 / primary, 1 = slot 2 / secondary) from UIM Read Transparent TLV 0x01, or -1 if unknown. */
+static inline int
+bba_uim_read_slot(const uint8_t *sdu, uint32_t n)
+{
+	uint32_t len = 0;
+	const uint8_t *sess;
+
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_REQUEST ||
+	    bbq_rd16(sdu + 3) != BBA_UIM_READ_TRANSPARENT) {
+		return -1;
+	}
+	sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &len);
+	if (sess == BBQ_NULL || len < 1u) {
+		return -1;
+	}
+	switch (sess[0]) {
+	case 0u: case 1u: case 4u: case 6u: case 8u:
+		return 0;
+	case 2u: case 3u: case 5u: case 7u: case 9u:
+		return 1;
+	default:
+		return -1;
+	}
+}
+
+/* Bitmask of logical slots (bit 0 = slot 1, bit 1 = slot 2) reported ABSENT (card_state == 0) in UIM STATUS_CHANGE_IND (0x0032). */
+static inline uint32_t
+bba_uim_absent_slots(const uint8_t *sdu, uint32_t n)
+{
+	uint32_t len = 0, off = 0, absent = 0;
+	const uint8_t *v;
+	int extended = 0;
+
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_INDICATION ||
+	    bbq_rd16(sdu + 3) != BBA_UIM_STATUS_CHANGE_IND) {
+		return 0u;
+	}
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x10, &len);
+	if (v == BBQ_NULL) {
+		v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x11, &len);
+		extended = 1;
+	}
+	if (v == BBQ_NULL) {
+		return 0u;
+	}
+	if (extended) {
+		if (len < 3u) {
+			return 0u;
+		}
+		uint32_t ngw = v[off++];
+		if (ngw > 5u || 2u * ngw >= len - off) {
+			return 0u;
+		}
+		off += 2u * ngw;
+		uint32_t n1x = v[off++];
+		if (n1x > 5u || 2u * n1x >= len - off) {
+			return 0u;
+		}
+		off += 2u * n1x;
+	} else {
+		if (len < 9u) {
+			return 0u;
+		}
+		off = 8u;
+	}
+	uint32_t ncards = v[off++];
+	if (ncards > (extended ? 5u : 2u)) {
+		return 0u;
+	}
+	for (uint32_t s = 0; s < ncards; s++) {
+		if (len - off < 6u) {
+			return 0u;
+		}
+		uint8_t card_state = v[off];
+		uint32_t apps = v[off + 5u];
+		if (apps > (extended ? 20u : 8u)) {
+			return 0u;
+		}
+		off += 6u;
+		for (uint32_t a = 0; a < apps; a++) {
+			if (len - off < 14u) {
+				return 0u;
+			}
+			uint32_t aid_len = v[off + 6u];
+			if (aid_len > 32u || len - off < 14u + aid_len) {
+				return 0u;
+			}
+			off += 14u + aid_len;
+		}
+		if (s < BBA_SLOTS && card_state == 0u) {
+			absent |= 1u << s;
+		}
+	}
+	return off == len ? absent : 0u;
 }
 
 /* The content of a successful read answer, at most `room` bytes: its length, or 0. */

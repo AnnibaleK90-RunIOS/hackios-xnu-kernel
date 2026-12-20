@@ -65,6 +65,7 @@
 #define BBQ_CTL_SET_DATA_FORMAT 0x0026u
 #define BBQ_CTL_SYNC            0x0027u
 #define BBQ_SERVICE_WDS         0x01u
+#define BBQ_SERVICE_NAS         0x03u
 #define BBQ_SERVICE_QOS         0x04u
 #define BBQ_QOS_BIND_DATA_PORT  0x002bu
 #define BBQ_WDS_STOP_NETWORK    0x0021u
@@ -103,7 +104,8 @@
 
 #define BBQ_CHANNELS            2u      /* 0: qmux1, 1: qmux2 */
 #define BBQ_MAX_CLIENTS         128u    /* CommCenter on 23G90 opens 82 over both channels */
-#define BBQ_MUX_SERVICES        1u      /* entries of bbq_mux_service() */
+#define BBQ_NAS_SUBS            2u      /* 0: primary subscription, 1: secondary subscription */
+#define BBQ_MUX_SERVICES        BBQ_NAS_SUBS    /* entries of bbq_mux_service(): one shared NAS port per subscription */
 /* Requests in flight on one shared port. One poll can send the whole transmit queue (128 requests) before a response is read. */
 #define BBQ_MUX_PENDING         128u
 
@@ -113,17 +115,25 @@ bbq_private_service(uint32_t service)
 	return service >= 0xe1u && service <= 0xeau;
 }
 
-/* Shared-port services by table index; WDS 0x01 and QOS 0x04 stay per client (own PDP/QoS context each). */
+/* Shared-port services by table index (NAS primary/secondary); WDS 0x01 and QOS 0x04 stay per client (own PDP/QoS context each). */
 static inline uint32_t
 bbq_mux_service(unsigned m)
 {
 	static const uint8_t services[BBQ_MUX_SERVICES] = {
-		0x03u,  /* NAS */
+		BBQ_SERVICE_NAS,        /* NAS sub 0 (primary) */
+		BBQ_SERVICE_NAS,        /* NAS sub 1 (secondary) */
 	};
 	return m < BBQ_MUX_SERVICES ? services[m] : 0u;
 }
 
-/* The table index of `service`, or -1 if its clients have ports of their own. */
+/* The subscription index (0 primary, 1 secondary) of shared port `m`. */
+static inline uint32_t
+bbq_mux_sub(unsigned m)
+{
+	return m < BBQ_MUX_SERVICES ? m : 0u;
+}
+
+/* First table index of `service` (non-negative if its clients share ports by subscription), or -1 if they have ports of their own. */
 static inline int
 bbq_mux_index(uint32_t service)
 {
@@ -157,7 +167,7 @@ enum bbq_state { BBQ_FREE = 0, BBQ_OPEN, BBQ_CLOSING };
 
 struct bbq_client {
 	uint8_t state, channel, service, cid;
-	uint8_t private_service;
+	uint8_t private_service, nas_sub;
 	uint32_t node, port;
 	uint64_t generation, server_generation;
 	/* WDS session tracking for this client's PDN (task-9 step 2, NX qmux state model). Zeroed at alloc. */
@@ -166,6 +176,16 @@ struct bbq_client {
 	uint16_t wds_bind_txn, wds_ipfam_txn, wds_start_txn, wds_stop_txn, wds_runtime_txn;
 	uint32_t wds_pkt_handle;
 };
+
+/* The shared-port table index for `c`, or -1 if `c` has a QRTR port of its own. */
+static inline int
+bbq_mux_client_index(const struct bbq_client *c)
+{
+	if (c == BBQ_NULL || bbq_mux_index(c->service) < 0) {
+		return -1;
+	}
+	return c->nas_sub < BBQ_NAS_SUBS ? (int)c->nas_sub : 0;
+}
 
 /* The generation and node:port of the selected server, or zero if absent. */
 typedef uint64_t (*bbq_find_server_t)(void *context, uint32_t service, uint32_t *node, uint32_t *port);
@@ -406,17 +426,20 @@ bbq_alloc_client(struct bbq_bridge *b, uint32_t channel, uint32_t service, uint3
 	return -1;
 }
 
-/* The requests client `slot` has in flight on a shared port are forgotten: their late responses are dropped. */
+/* The requests client `slot` has in flight on any shared port are forgotten: their late responses are dropped. */
 static inline void
 bbq_mux_forget(struct bbq_bridge *b, unsigned slot)
 {
-	int m = bbq_mux_index(b->client[slot].service);
-	struct bbq_mux *x = m >= 0 ? &b->mux[m] : BBQ_NULL;
-
-	for (unsigned i = 0; x != BBQ_NULL && x->waiting != 0 && i < BBQ_MUX_PENDING; i++) {
-		if (x->request[i].generation != 0 && x->request[i].slot == slot) {
-			x->request[i].generation = 0;
-			x->waiting--;
+	if (bbq_mux_index(b->client[slot].service) < 0) {
+		return;
+	}
+	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
+		struct bbq_mux *x = &b->mux[m];
+		for (unsigned i = 0; x->waiting != 0 && i < BBQ_MUX_PENDING; i++) {
+			if (x->request[i].generation != 0 && x->request[i].slot == slot) {
+				x->request[i].generation = 0;
+				x->waiting--;
+			}
 		}
 	}
 }
@@ -767,18 +790,18 @@ bbq_mux_find(struct bbq_mux *x, uint32_t txn)
 }
 
 /*
- * A request of client `slot`, queued while the client had `generation`, leaves on its service's shared port. Returns the
- * transaction it carries there instead of `client_txn`: 1 to 65535 and none in flight. Returns 0 if the client has gone or
- * has a port of its own. With every entry in flight, the oldest request is given up and counted in `evicted`.
+ * A request of client `slot`, queued while the client had `generation`, leaves on shared port `m`. Returns the transaction it
+ * carries there instead of `client_txn`: 1 to 65535 and none in flight. Returns 0 if the client has gone or `m` does not match
+ * its service. With every entry in flight, the oldest request is given up and counted in `evicted`.
  */
 static inline uint32_t
-bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn)
+bbq_mux_track_port(struct bbq_bridge *b, unsigned m, unsigned slot, uint64_t generation, uint32_t client_txn)
 {
 	struct bbq_mux_request *q = BBQ_NULL, *oldest;
 	struct bbq_mux *x;
-	int m;
 
-	if (!bbq_queued_client_current(b, slot, generation) || (m = bbq_mux_index(b->client[slot].service)) < 0) {
+	if (!bbq_queued_client_current(b, slot, generation) || m >= BBQ_MUX_SERVICES ||
+	    bbq_mux_service(m) != b->client[slot].service) {
 		return 0;
 	}
 	x = &b->mux[m];
@@ -806,6 +829,13 @@ bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t
 	q->slot = (uint8_t)slot;
 	x->waiting++;
 	return q->txn;
+}
+
+static inline uint32_t
+bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn)
+{
+	int m = slot < BBQ_MAX_CLIENTS ? bbq_mux_client_index(&b->client[slot]) : -1;
+	return m >= 0 ? bbq_mux_track_port(b, (unsigned)m, slot, generation, client_txn) : 0u;
 }
 
 /* NAS indications register leaving a shared port: CC clients turn off indications others wait for (0x24/0x4e/0x51 never
@@ -889,7 +919,7 @@ bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, co
 	} else {
 		for (i = first; i < BBQ_MAX_CLIENTS && c == BBQ_NULL; i++) {
 			const struct bbq_client *k = &b->client[i];
-			if (k->state == BBQ_OPEN && bbq_mux_index(k->service) == (int)m && k->node == node && k->port == port &&
+			if (k->state == BBQ_OPEN && bbq_mux_client_index(k) == (int)m && k->node == node && k->port == port &&
 			    bbq_client_current(b, k)) {
 				c = k;
 			}
@@ -916,15 +946,18 @@ bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, co
 	return r;
 }
 
-/* Whether the shared port of `m` has to be closed: its service has no open client, or the MPSS restarted since it opened. */
+/* Whether the shared port of `m` has to be closed: it has no open client or in-flight request, or the MPSS restarted since it opened. */
 static inline int
 bbq_mux_idle(const struct bbq_bridge *b, unsigned m)
 {
 	if (m >= BBQ_MUX_SERVICES || b->mux[m].reopen) {
 		return 1;
 	}
+	if (b->mux[m].waiting != 0) {
+		return 0;
+	}
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-		if (b->client[i].state == BBQ_OPEN && bbq_mux_index(b->client[i].service) == (int)m) {
+		if (b->client[i].state == BBQ_OPEN && bbq_mux_client_index(&b->client[i]) == (int)m) {
 			return 0;
 		}
 	}

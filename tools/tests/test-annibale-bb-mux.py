@@ -110,10 +110,52 @@ static unsigned receive(struct bbq_bridge *b, uint32_t port, const uint8_t *sdu,
 }
 
 static void test_table(void) {
-    assert(bbq_mux_index(0x03) == 0 && bbq_mux_service(0) == 0x03);
+    assert(bbq_mux_index(0x03) == 0 && bbq_mux_service(0) == 0x03 && bbq_mux_service(1) == 0x03);
+    assert(bbq_mux_sub(0) == 0 && bbq_mux_sub(1) == 1 && BBQ_MUX_SERVICES == 2);
     /* WDS and QOS own a PDP or QoS context per client; UIM stays per client too */
     assert(bbq_mux_index(0x01) < 0 && bbq_mux_index(0x04) < 0 && bbq_mux_index(0x0b) < 0 && bbq_mux_index(0) < 0);
     assert(bbq_mux_index(0xe2) < 0 && bbq_mux_service(BBQ_MUX_SERVICES) == 0);
+}
+
+static void test_dual_sub_isolation(void) {
+    struct bbq_bridge b;
+    uint8_t s[64], txns[BBQ_MAX_CLIENTS];
+    int got[BBQ_MAX_CLIENTS];
+
+    bbq_init(&b, find_server, (void *)0);
+    struct client sub0a = open_client(&b, 0, 0x03), sub0b = open_client(&b, 1, 0x03);
+    struct client sub1a = open_client(&b, 0, 0x03), sub1b = open_client(&b, 1, 0x03);
+    b.client[sub1a.slot].nas_sub = 1;
+    b.client[sub1b.slot].nas_sub = 1;
+    assert(bbq_mux_idle(&b, 0) == 0 && bbq_mux_idle(&b, 1) == 0);
+    uint32_t t0 = send_request(&b, &sub0a, 10), t1 = send_request(&b, &sub1a, 10);
+    assert(t0 != 0 && t1 != 0 && b.mux[0].waiting == 1 && b.mux[1].waiting == 1);
+
+    /* sub 0 indication reaches only sub 0 clients; sub 1 indication reaches only sub 1 clients */
+    uint32_t n = modem_sdu(s, BBQ_INDICATION, 0, 0x24);
+    assert(receive(&b, 41, s, n, got, txns) == 2);
+    assert((got[0] == sub0a.slot && got[1] == sub0b.slot) || (got[0] == sub0b.slot && got[1] == sub0a.slot));
+    unsigned count1 = 0, next = 0;
+    for (;;) {
+        struct bbq_result r = bbq_mux_modem(&b, 1, 0, 41, s, n, &next, out, sizeof out);
+        if (r.action != BBQ_REPLY) break;
+        got[count1++] = r.slot;
+    }
+    assert(count1 == 2 && ((got[0] == sub1a.slot && got[1] == sub1b.slot) || (got[0] == sub1b.slot && got[1] == sub1a.slot)));
+
+    /* responses match per-subscription port independently */
+    n = modem_sdu(s, BBQ_RESPONSE, t1, 0x4d);
+    next = 0;
+    struct bbq_result r1 = bbq_mux_modem(&b, 1, 0, 41, s, n, &next, out, sizeof out);
+    assert(r1.action == BBQ_REPLY && r1.slot == sub1a.slot && bbq_rd16(out + BBQ_HDR + 1) == 10);
+    n = modem_sdu(s, BBQ_RESPONSE, t0, 0x4d);
+    assert(receive(&b, 41, s, n, got, txns) == 1 && got[0] == sub0a.slot && txns[0] == 10);
+
+    /* closing all sub 1 clients idles mux[1] without disturbing mux[0] */
+    close_client(&b, &sub1a, 0x03);
+    assert(bbq_mux_idle(&b, 1) == 0 && bbq_mux_idle(&b, 0) == 0);
+    close_client(&b, &sub1b, 0x03);
+    assert(bbq_mux_idle(&b, 1) == 1 && bbq_mux_idle(&b, 0) == 0);
 }
 
 static void test_shared_nas(void) {
@@ -297,6 +339,7 @@ static void test_table_full(void) {
 int main(void) {
     test_table();
     test_shared_nas();
+    test_dual_sub_isolation();
     test_restart();
     test_table_full();
     /* NAS Register Indications: every 0 becomes 1, other messages, services and wider TLVs are left alone */
@@ -645,7 +688,7 @@ int main() {
     annibale_bb_poll();
     assert(!shared->open && closes == 1 && sent[19].port->open && sent[20].port->open);
     annibale_bb_report();
-    assert(logged.find("shared port svc 0x3 closed: 0 clients, in flight 0, answered 20, indications 2, dropped 1") != std::string::npos);
+    assert(logged.find("shared port svc 0x3 sub 0 closed: 0 clients, in flight 0, answered 20, indications 2, dropped 1") != std::string::npos);
 
     /* the next NAS request opens a new shared port */
     client late = open_client(1, 0x03);
@@ -702,14 +745,14 @@ int main() {
     assert(opens == 5 && sends == 27 && sent[26].port == &ports[4] && sent[26].to == 41 && bbq_rd16(sent[26].data + 3) == 0x33);
     assert(sent[26].len == BBQ_SDU_HDR + 11 && sent[26].data[BBQ_SDU_HDR + 4] == 0x21 && sent[26].data[BBQ_SDU_HDR + 7] == 2);
     assert(sent[26].data[BBQ_SDU_HDR] == 0x17 && sent[26].data[BBQ_SDU_HDR + 3] == 0);
-    assert(lines("NAS serving system: registration 1, CS 1, PS 1, radio 14") == 1);
+    assert(lines("NAS serving system sub 0: registration 1, CS 1, PS 1, radio 14") == 1);
     {
         uint8_t a[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, 1, 0, 0x33, 0, 7, 0, 0x02, 4, 0, 0, 0, 0, 0 };
         ports[4].receive(ports[4].context, 0, 41, a, sizeof(a));
-        assert(drain(got) == 0 && lines("NAS usage preference answer: error 0") == 1);
+        assert(drain(got) == 0 && lines("NAS usage preference sub 0 answer: error 0") == 1);
     }
     assert(serving(1) == 1 && sends == 27);
-    assert(serving(2) == 1 && sends == 27 && lines("NAS serving system: registration 2") == 1);
+    assert(serving(2) == 1 && sends == 27 && lines("NAS serving system sub 0: registration 2") == 1);
     assert(serving(1) == 1 && opens == 5 && sends == 28 && sent[27].port == &ports[4]);
     bb_usage_arg = 0;
 
@@ -746,7 +789,7 @@ int main() {
     annibale_bb_poll();
     assert(drain(got) == 0 && sends == 30 && bbq_rd16(sent[29].data + 3) == 0x26 && sent[29].to == 45);
 
-    /* NAS on the shared port: a bind to subscription two and that client's preferences are answered here; a primary bind goes out */
+    /* NAS per-subscription shared ports: sub 0 and sub 1 each get their own shared QRTR port; sub >= 2 is answered locally */
     auto bind = [&](const client &c, uint16_t txn, uint16_t msg, uint8_t value) {
         uint8_t q[BBQ_HDR + BBQ_SDU_HDR + 4];
         q[0] = 1; bbq_wr16(q + 1, sizeof(q) - 1); q[3] = 0; q[4] = 0x03; q[5] = c.cid;
@@ -757,14 +800,45 @@ int main() {
         return drain(got);
     };
     client second_sub = open_client(1, 0x03);
+    client third_sub = open_client(1, 0x03);
     unsigned before = sends;
-    assert(bind(second_sub, 40, 0x45, 1) == 1 && got[0].message == 0x45 && got[0].txn == 40 && sends == before);
-    assert(bind(second_sub, 41, 0x33, 0) == 1 && got[0].message == 0x33 && sends == before);
+    /* sub 1 bind and preferences go to a distinct shared QRTR port (mux[1]), separate from sub 0 (mux[0]) */
+    assert(bind(second_sub, 40, 0x45, 1) == 0 && sends == before + 1 && bbq_rd16(sent[before].data + 3) == 0x45);
+    annibale_qrtr_port *sub1_port = sent[before].port;
+    assert(sub1_port != sent[28].port && sub1_port->open);
+    assert(bind(second_sub, 41, 0x33, 0) == 0 && sends == before + 2 && sent[before + 1].port == sub1_port);
+    /* sub 0 bind and preferences continue on mux[0] */
+    assert(bind(after, 42, 0x45, 0) == 0 && sends == before + 3 && sent[before + 2].port == sent[28].port &&
+           bbq_rd16(sent[before + 2].data + 3) == 0x45);
+    assert(bind(after, 43, 0x33, 0) == 0 && sends == before + 4 && sent[before + 3].port == sent[28].port);
+    /* sub 2 (>= BBQ_NAS_SUBS) is still answered locally */
+    assert(bind(third_sub, 46, 0x45, 2) == 1 && got[0].message == 0x45 && got[0].txn == 46 && sends == before + 4);
+    assert(bind(third_sub, 47, 0x33, 0) == 1 && got[0].message == 0x33 && sends == before + 4);
     assert(lines("NAS message 0x45 of cid") == 1 && lines("NAS message 0x33 of cid") == 1);
-    assert(bind(after, 42, 0x45, 0) == 0 && sends == before + 1 && bbq_rd16(sent[before].data + 3) == 0x45);
-    assert(bind(after, 43, 0x33, 0) == 0 && sends == before + 2);
+    close_client(third_sub);
+    annibale_bb_poll();
 
-    /* preferences with Apple's TLVs only are answered here, also for a primary client; one standard TLV sends them */
+    /* serving system on sub 1 reaches only sub 1 clients, updates nas2_reg, and sends sub 1 bind + usage preference */
+    bb_usage_arg = 2;
+    {
+        unsigned sends_before_sub1_srv = sends;
+        uint8_t srv1[BBQ_SDU_HDR + 9] = { BBQ_INDICATION, 0, 0, 0x24, 0, 9, 0, 0x01, 6, 0, 1, 1, 1, 1, 1, 12 };
+        sub1_port->receive(sub1_port->context, 0, 41, srv1, sizeof(srv1));
+        annibale_bb_poll();
+        n = drain(got);
+        assert(n == 1 && got[0].cid == second_sub.cid && got[0].channel == second_sub.channel && got[0].message == 0x24);
+        assert(status().find("nas2_reg=1 nas2_radio=12") != std::string::npos);
+        assert(lines("NAS serving system sub 1: registration 1, CS 1, PS 1, radio 12") == 1);
+        /* sub 1 usage port sends Bind Subscription (0x45 sub=1) first, then Set System Selection Preference (0x33 usage=2) */
+        assert(sends == sends_before_sub1_srv + 2);
+        assert(bbq_rd16(sent[sends_before_sub1_srv].data + 3) == 0x45 &&
+               sent[sends_before_sub1_srv].data[BBQ_SDU_HDR + 3] == 1);
+        assert(bbq_rd16(sent[sends_before_sub1_srv + 1].data + 3) == 0x33 &&
+               sent[sends_before_sub1_srv + 1].port == sent[sends_before_sub1_srv].port);
+    }
+    bb_usage_arg = 0;
+
+    /* preferences with Apple's TLVs only are answered here on both sub 0 and sub 1; mixed 0x33 strips Apple TLVs */
     auto prefs = [&](const client &c, uint16_t txn, uint8_t type) {
         uint8_t q[BBQ_HDR + BBQ_SDU_HDR + 8];
         q[0] = 1; bbq_wr16(q + 1, sizeof(q) - 1); q[3] = 0; q[4] = 0x03; q[5] = c.cid;
@@ -775,12 +849,71 @@ int main() {
         annibale_bb_poll();
         return drain(got);
     };
-    assert(prefs(after, 44, 0xa4) == 1 && got[0].message == 0x33 && got[0].txn == 44 && sends == before + 2);
-    assert(lines("with Apple's TLVs only (first 0xa5) answered here") == 1);
-    assert(prefs(after, 45, 0x31) == 0 && sends == before + 3 && bbq_rd16(sent[before + 2].data + 3) == 0x33);
-    /* mixed 0x33 (0xa5 + 0x31) must strip the Apple TLV 0xa5 and forward only 0x31 */
-    assert(sent[before + 2].len == BBQ_SDU_HDR + 4 && bbq_rd16(sent[before + 2].data + 5) == 4);
-    assert(sent[before + 2].data[BBQ_SDU_HDR] == 0x31 && lines("stripped 1 Apple TLV(s)") == 1);
+    unsigned before_prefs = sends;
+    assert(prefs(after, 44, 0xa4) == 1 && got[0].message == 0x33 && got[0].txn == 44 && sends == before_prefs);
+    assert(prefs(second_sub, 48, 0xa4) == 1 && got[0].message == 0x33 && got[0].txn == 48 && sends == before_prefs);
+    assert(lines("with Apple's TLVs only (first 0xa5) answered here") == 2);
+    assert(prefs(after, 45, 0x31) == 0 && sends == before_prefs + 1 && bbq_rd16(sent[before_prefs].data + 3) == 0x33);
+    /* mixed 0x33 (0xa5 + 0x31) must strip the Apple TLV 0xa5 and forward only 0x31 on each subscription's port */
+    assert(sent[before_prefs].len == BBQ_SDU_HDR + 4 && bbq_rd16(sent[before_prefs].data + 5) == 4);
+    assert(sent[before_prefs].data[BBQ_SDU_HDR] == 0x31 && sent[before_prefs].port == sent[28].port);
+    assert(prefs(second_sub, 49, 0x31) == 0 && sends == before_prefs + 2 && sent[before_prefs + 1].port == sub1_port);
+    assert(sent[before_prefs + 1].len == BBQ_SDU_HDR + 4 && sent[before_prefs + 1].data[BBQ_SDU_HDR] == 0x31);
+    assert(lines("stripped 1 Apple TLV(s)") == 2);
+
+    /* Dual-slot BSP 0xb00c activation + UIM slot-isolated ICCID reads + 0x0032 card removal */
+    {
+        bb_act.extended = true;
+        client bsp = open_client(0, BBA_SVC_BSP);
+        uint8_t act_reg[BBQ_HDR + BBQ_SDU_HDR] = { 1, BBQ_HDR + BBQ_SDU_HDR - 1, 0, 0, BBA_SVC_BSP, bsp.cid,
+                                                   BBQ_REQUEST, 1, 0, 0x0c, 0xb0, 0, 0 };
+        host(0, act_reg, sizeof(act_reg));
+        assert(drain(got) == 2 && got[0].type == BBQ_RESPONSE && got[1].type == BBQ_INDICATION &&
+               got[1].message == BBA_ACTIVATION_REGISTER);
+
+        client uim2 = open_client(0, BBA_SVC_UIM);
+        auto request_iccid = [&](uint16_t txn, uint8_t sess_type) {
+            uint8_t req[BBQ_HDR + BBQ_SDU_HDR + 14] = {
+                1, BBQ_HDR + BBQ_SDU_HDR + 14 - 1, 0, 0, BBA_SVC_UIM, uim2.cid,
+                BBQ_REQUEST, (uint8_t)txn, (uint8_t)(txn >> 8), 0x20, 0x00, 14, 0,
+                0x01, 3, 0, sess_type, 1, 0, 0x02, 5, 0, 0xe2, 0x2f, 2, 0, 0x3f,
+            };
+            unsigned sb = sends;
+            host(0, req, sizeof(req));
+            annibale_bb_poll();
+            assert(sends == sb + 1);
+            return sent[sb].port;
+        };
+        auto answer_iccid = [&](auto *port, uint16_t txn, const uint8_t ef[10]) {
+            uint8_t rsp[BBQ_SDU_HDR + 7 + 15] = {
+                BBQ_RESPONSE, (uint8_t)txn, (uint8_t)(txn >> 8), 0x20, 0x00, 22, 0,
+                0x02, 4, 0, 0, 0, 0, 0, 0x11, 12, 0, 10, 0,
+            };
+            memcpy(rsp + BBQ_SDU_HDR + 12, ef, 10);
+            port->receive(port->context, 0, 42, rsp, sizeof(rsp));
+        };
+        const uint8_t ef1[10] = { 0x98, 0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54, 0xf6 };
+        const uint8_t ef2[10] = { 0x98, 0x68, 0x00, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0xf3 };
+        answer_iccid(request_iccid(101, 0x00), 101, ef1);
+        assert(drain(got) == 2 && bb_act.slot[0].iccid_known && !bb_act.slot[1].iccid_known);
+        answer_iccid(request_iccid(102, 0x02), 102, ef2);
+        assert(drain(got) == 2 && bb_act.slot[0].iccid_known && bb_act.slot[1].iccid_known);
+        /* slot 1 ICCID must not be overwritten by slot 2 */
+        assert(bb_act.slot[0].iccid[1] == 0x01 && bb_act.slot[1].iccid[1] == 0x86);
+        /* UIM 0x0032 marking slot 2 absent clears slot 2 cache and re-indicates without touching slot 1 */
+        uint8_t absent_sdu[BBQ_SDU_HDR + 24] = {
+            BBQ_INDICATION, 0, 0, 0x32, 0x00, 24, 0,
+            0x10, 21, 0, 0,0, 0xff,0xff, 0,1, 0xff,0xff, 2,
+            1, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0,
+        };
+        auto *pending = request_iccid(103, 0x02);
+        pending->receive(pending->context, 0, 42, absent_sdu, sizeof(absent_sdu));
+        assert(drain(got) == 2 && bb_act.slot[0].iccid_known && !bb_act.slot[1].iccid_known);
+        answer_iccid(pending, 103, ef2);
+        assert(drain(got) == 1 && bb_act.slot[0].iccid_known && !bb_act.slot[1].iccid_known);
+        bb_act.extended = false;
+    }
     /* A late first GET must not release a waiting Bind during verification. */
     auto queue_bind = [&]() {
         client data = open_client(0, BBQ_SERVICE_WDS);
@@ -945,7 +1078,8 @@ MUTATIONS = (
     ("annibale_bb_qmux.h", "\tbbq_wr16(out + BBQ_HDR + 1, txn);\n\tr.action = BBQ_REPLY;", "\tr.action = BBQ_REPLY;"),
     ("annibale_bb_qmux.h", "\tbbq_mux_forget(b, slot);\n\tc->state =", "\tc->state ="),
     ("annibale_bb_qmux.h", "\t\tb->mux[m].reopen = 1;", "\t\t(void)b->mux[m].reopen;"),
-    ("annibale_bb_qmux.h", "0x03u,  /* NAS */", "0x02u,  /* NAS */"),
+    ("annibale_bb_qmux.h", "BBQ_SERVICE_NAS,        /* NAS sub 0 (primary) */", "0x02u,                  /* NAS sub 0 (primary) */"),
+    ("annibale_bb_qmux.h", "return c->nas_sub < BBQ_NAS_SUBS ? (int)c->nas_sub : 0;", "return 0;"),
     ("annibale_bb_qmux.h", "\t\t*next = i;\n", "\t\t*next = BBQ_MAX_CLIENTS;\n"),
     ("AnnibaleBaseband.cpp", "\t\t\tbbq_wr16(tx.data + 1, txn);\n", "\n"),
     ("AnnibaleBaseband.cpp", "\t\t\t\tbbq_mux_untrack(&bb_qmux, (unsigned)mux, mux_txn);", "\t\t\t\t;"),
@@ -954,10 +1088,11 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "\t\t\tbool late = e->answered;", "\t\t\tbool late = false;"),
     ("AnnibaleBaseband.cpp", "\tbb_pending_expire();\n", "\n"),
     ("AnnibaleBaseband.cpp", "\t\tif (pending != NULL && (error != 0 || !live)) {", "\t\tif (pending != NULL && !live) {"),
-    ("AnnibaleBaseband.cpp", "\tif (v[0] != 1u) {\n\t\tbb_serving.usage_sent = false;", "\tif (v[0] != 1u) {\n\t\t;"),
-    ("AnnibaleBaseband.cpp", "\tbb_usage.close = true;\n", "\n"),
+    ("AnnibaleBaseband.cpp", "\tif (v[0] != 1u) {\n\t\tsv.usage_sent = false;", "\tif (v[0] != 1u) {\n\t\t;"),
+    ("AnnibaleBaseband.cpp", "\t\tbb_usage[sub].close = true;\n", "\n"),
+    ("AnnibaleBaseband.cpp", "if (sub != 0 && !bb_usage_bound[sub]) {", "if (false && !bb_usage_bound[sub]) {"),
     ("AnnibaleBaseband.cpp", "message != 0x55u && message != 0x58u", "message != 0x58u"),
-    ("AnnibaleBaseband.cpp", "\t\tif (v[0] == 0) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
+    ("AnnibaleBaseband.cpp", "\t\tif (v[0] < BBQ_NAS_SUBS) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),
     ("AnnibaleBaseband.cpp", "if (new_len != 0) {", "if (false && new_len != 0) {"),
     ("AnnibaleBaseband.cpp", "bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()", "false"),
