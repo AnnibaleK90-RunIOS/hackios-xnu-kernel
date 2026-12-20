@@ -1132,7 +1132,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 
 out:
 	if (power && readable) {
-		annibale_bt_start();
+		annibale_bt_start(false);
 	}
 	printf("pcie: the survey is over: %s%s; %s\n",
 	    link_up ? "the link is up" : "the link is down", ep_alive ? " and the card identified itself" : "",

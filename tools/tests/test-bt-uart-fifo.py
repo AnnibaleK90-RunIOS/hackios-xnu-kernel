@@ -23,7 +23,7 @@ stub = r"""
 """
 model = r"""
 typedef uintptr_t vm_offset_t;
-static const uintptr_t se = 0x10000, gcc = 0x80000;
+static const uintptr_t se = 0x10000, gcc = 0x80000, tlmm = 0x20000;
 static uint32_t rcg[64], rcg_writes, clock_writes, live_clock_writes;
 static bool update_stuck;
 static uint32_t reg[1024], rx_len, rx_fifo_overruns, pops, starts, fifo_word;
@@ -35,6 +35,17 @@ static uint32_t uart_oversampling = 16, se_hz = 7372800, se_clock_select, curren
 static uint32_t stuck_mask, config_writes, commands, aborts;
 static uint64_t ticks = 1;
 static bool emulate_timeout;
+static bool uart_pins = true, reset_ok, drain_fifo;
+static unsigned resets;
+static void annibale_bt_uart_status(const char *when);
+static void pins(vm_offset_t base, bool enabled) {
+    assert(base == tlmm && enabled != uart_pins && !(reg[SE_GENI_STATUS / 4] & (GENI_M_ACTIVE | GENI_S_ACTIVE)));
+    uart_pins = enabled;
+}
+static bool mhi_pcie_reset_bt(void) {
+    assert(!uart_pins && !resets++);
+    return reset_ok;
+}
 static unsigned ios_reads, payload_writes, log_count;
 static char messages[16][256];
 static void us(unsigned n) { ticks += (uint64_t)n * 1000; }
@@ -57,6 +68,10 @@ static uint32_t rd(uintptr_t addr) {
         ios_reads++;
     }
     if (off == SE_GENI_RX_FIFO) {
+        if (drain_fifo) {
+            assert(!uart_pins && (reg[SE_GENI_RX_FIFO_STATUS / 4] & 0x1ffffffu));
+            reg[SE_GENI_RX_FIFO_STATUS / 4]--;
+        }
         pops++;
         return fifo_word;
     }
@@ -190,6 +205,19 @@ int main(int argc, char **argv) {
         assert(annibale_bt_uart_poll() == 0);
         assert(starts == 1 && rx_fifo_overruns == 1);
         assert(annibale_bt_uart_poll() == 0 && starts == 1 && rx_fifo_overruns == 1);
+    } else if (!strncmp(argv[1], "reset-", 6)) {
+        reg[SE_GENI_STATUS / 4] = GENI_M_ACTIVE | GENI_S_ACTIVE;
+        stuck_mask = !strcmp(argv[1], "reset-m") ? GENI_M_ACTIVE : !strcmp(argv[1], "reset-s") ? GENI_S_ACTIVE : 0;
+        reg[SE_HW_PARAM_1 / 4] = 48u << 16;
+        reg[SE_GENI_RX_FIFO_STATUS / 4] = 0x9000002f;
+        reg[SE_GENI_TX_FIFO_STATUS / 4] = !strcmp(argv[1], "reset-tx");
+        rx_len = 4093;
+        reset_ok = strcmp(argv[1], "reset-power") != 0;
+        drain_fifo = strcmp(argv[1], "reset-rx") != 0;
+        assert(annibale_bt_uart_reset() == !strcmp(argv[1], "reset-ok"));
+        assert(uart_pins && resets == !stuck_mask && !starts);
+        assert(pops == (stuck_mask ? 0u : drain_fifo ? 47u : 48u));
+        assert(rx_len == (stuck_mask ? 4093u : 0u));
     } else if (!strcmp(argv[1], "busy-tx")) {
         const uint8_t version[] = {1, 0, 0xfc, 1, 0x19};
         const uint8_t reset[] = {1, 3, 0x0c, 0};
@@ -215,25 +243,30 @@ int main(int argc, char **argv) {
         assert(ticks == (stuck_mask ? 2000001u : 1u));
     } else if (!strcmp(argv[1], "trace")) {
         uint8_t command[] = {1, 0, 0xfc, 1, 0x19};
-        trace_next_rom_tx = true;
+        assert(annibale_bt_uart_config(16));
         emulate_timeout = true;
         rx_len = 4093;
         assert(!annibale_bt_uart_write(command, sizeof(command)));
-        assert(!trace_next_rom_tx && !tracing_rom_tx && ios_reads == 3 && payload_writes == 2);
+        assert(!trace_next_rom_tx && !tracing_rom_tx && ios_reads == 6 && payload_writes == 2);
+        assert(rom_tx_samples[ROM_RX_START].seen && rom_tx_samples[ROM_TX_QUEUED].ios == 2);
         assert(rom_tx_samples[ROM_BEFORE_TX].ios == 0 && rom_tx_samples[ROM_RX_NO_ROOM].ios == 2);
         assert(rom_tx_samples[ROM_RX_NO_ROOM].rx_fifo == 0x9000002f);
         assert(rom_tx_samples[ROM_TX_DEADLINE].status & GENI_M_ACTIVE);
         assert(rom_tx_samples[ROM_RX_NO_ROOM].ticks < rom_tx_samples[ROM_TX_DEADLINE].ticks);
-        unsigned first = log_count - 3;
+        assert(rom_tx_samples[ROM_TX_STOPPED].seen && !(rom_tx_samples[ROM_TX_STOPPED].status & GENI_M_ACTIVE));
+        unsigned first = log_count - 5;
+        assert(strstr(messages[first-1], "ROM TX rx-start"));
         assert(strstr(messages[first], "ROM TX before-tx") && strstr(messages[first], "cts=1"));
-        assert(strstr(messages[first+1], "ROM TX rx-no-room") && strstr(messages[first+1], "cts=0"));
-        assert(strstr(messages[first+2], "ROM TX tx-deadline") && strstr(messages[first+2], "buffered=4093"));
+        assert(strstr(messages[first+1], "ROM TX tx-queued") && strstr(messages[first+1], "cts=0"));
+        assert(strstr(messages[first+2], "ROM TX rx-no-room") && strstr(messages[first+2], "cts=0"));
+        assert(strstr(messages[first+3], "ROM TX tx-deadline") && strstr(messages[first+3], "buffered=4093"));
+        assert(strstr(messages[first+4], "ROM TX tx-stopped"));
         emulate_timeout = false;
-        assert(annibale_bt_uart_write(command, sizeof(command)) && ios_reads == 3);
-        assert(log_count == first+3 && payload_writes == 4);
-        trace_next_rom_tx = true;
+        assert(annibale_bt_uart_write(command, sizeof(command)) && ios_reads == 6);
+        assert(log_count == first+5 && payload_writes == 4);
+        assert(annibale_bt_uart_config(32));
         assert(annibale_bt_uart_write(command, sizeof(command)));
-        assert(log_count == first+4 && ios_reads == 4 && payload_writes == 6);
+        assert(log_count == first+7 && ios_reads == 9 && payload_writes == 6);
         assert(!rom_tx_samples[ROM_RX_NO_ROOM].seen && !rom_tx_samples[ROM_TX_DEADLINE].seen);
     } else {
         for (unsigned room = 1; room <= 3; room++) {
@@ -276,6 +309,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(unit), "-o", str(exe)], check=True)
     failures = []
     checks = ["cancel", "tail", "trace", "busy-tx", "configure-m", "configure-s", "configure-idle"]
+    checks.extend("reset-" + case for case in ("ok", "m", "s", "power", "rx", "tx"))
     for rate in (115200, 3000000):
         for dfs, statuses in ((0, (0, 1, 2, 4, 5)), (1, (0, 1, 2, 3, 5))):
             for status in statuses:

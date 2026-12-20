@@ -21,6 +21,7 @@
 
 /* clocks, pins and the engine's own checks (protocol, FIFO interface); false after saying why */
 bool annibale_bt_uart_open(void);
+bool annibale_bt_uart_reset(void);
 /* 8N1, RTS/CTS flow control, BT_BAUD at that oversampling (16 or 32); the receiver started, the buffer emptied */
 bool annibale_bt_uart_config(uint32_t oversampling);
 /* dynamic baud rate switch (115200 <-> 3000000): reconfigures S6 RCG clock & GENI dividers */

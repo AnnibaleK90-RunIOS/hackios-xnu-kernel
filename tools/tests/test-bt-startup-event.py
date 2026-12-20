@@ -11,6 +11,7 @@ STUBS = r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #define H4_EVENT 4
@@ -20,7 +21,8 @@ STUBS = r"""
 #define BT_UART_RX_BYTES 4096
 #define NSEC_PER_MSEC 1000000
 #define NSEC_PER_USEC 1000
-#define bt_say(...) ((void)0)
+static char message[256];
+#define bt_say(...) ((void)snprintf(message, sizeof(message), __VA_ARGS__))
 #define annibale_bt_hex(...) ((void)0)
 
 static uint8_t buffer[BT_UART_RX_BYTES], later[BT_UART_RX_BYTES];
@@ -50,7 +52,32 @@ static bool annibale_bt_uart_write(const uint8_t *data, uint32_t n) {
 }
 """
 TEST = r"""
+static void check_report(void) {
+    const uint8_t stream[] = {
+        4, 0xff, 8, 0, 0, 4, 0xff, 5, 1, 8, 0,
+        4, 0xff, 5, 1, 8, 0x12, 1, 0,
+        4, 0xff, 5, 1, 8, 0xff, 0xff, 0,
+        4, 0xff, 246, 1, 8, 0, 0, 0
+    };
+    memcpy(buffer, stream, sizeof(stream));
+    for (unsigned split = 0; split <= sizeof(stream); split++) {
+        available = split;
+        report_rom_events();
+        assert(available == split && !memcmp(buffer, stream, sizeof(stream)));
+        unsigned events = (split >= 11) + (split >= 19) + (split >= 27);
+        char expected[256];
+        snprintf(expected, sizeof(expected), "bt: ROM RX events=%u vendor=%u qca-dump=%u first-seq=%u last-seq=%u unparsed=%u\n",
+                 events, events, events ? events - 1 : 0, events >= 2 ? 274 : 0,
+                 events == 3 ? 65535 : events == 2 ? 274 : 0, split - (events ? 3 + 8 * events : 0));
+        assert(!strcmp(message, expected));
+    }
+    buffer[0] = 2;
+    report_rom_events();
+    assert(strstr(message, "events=0 vendor=0 qca-dump=0"));
+}
+
 int main(void) {
+    check_report();
     uint8_t vendor[258] = {4, 0xff}, reply[] = {4, 0x0e, 4, 1, 0x00, 0xfc, 0};
     uint8_t out[260];
     const uint8_t lengths[] = {0, 198, 246, 255};
@@ -93,7 +120,8 @@ def function(source, signature):
 source = SOURCE.read_text()
 parts = [STUBS, function(source, "static uint64_t\nhci_deadline("),
          function(source, "static uint32_t\nhci_event("),
-         function(source, "static void\ndiscard_startup_rx("), TEST]
+         function(source, "static void\ndiscard_startup_rx("),
+         function(source, "static void\nreport_rom_events("), TEST]
 with tempfile.TemporaryDirectory() as directory:
     cfile = Path(directory) / "startup.c"
     binary = cfile.with_suffix("")
