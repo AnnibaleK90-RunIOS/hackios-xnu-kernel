@@ -83,6 +83,28 @@ struct annibale_environment_snapshot_v1 {
 };
 #define ANNIBALE_SENSORS_GET_ENVIRONMENT_V1 _IOR('S', 6, struct annibale_environment_snapshot_v1)
 
+struct annibale_environment_edge_v1 {
+	uint64_t received_at;
+	uint32_t sequence;
+	uint32_t near;
+};
+
+#define ANNIBALE_ENV_VALID_FRONT_ALS   (1u << 0)
+#define ANNIBALE_ENV_VALID_FRONT_IR    (1u << 1)
+#define ANNIBALE_ENV_VALID_BACK_RAW    (1u << 2)
+
+struct annibale_environment_snapshot_v2 {
+	struct annibale_environment_snapshot_v1 front;
+	uint64_t generation;
+	uint64_t back_received_at;
+	uint32_t back_als_lux;
+	uint32_t back_raw;
+	uint32_t valid;
+	uint32_t edge_count;
+	struct annibale_environment_edge_v1 edges[4];
+};
+#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 9, struct annibale_environment_snapshot_v2)
+
 /* Each timestamp belongs to this sample. The SSC clock has not been aligned to Mach time. */
 struct annibale_motion_snapshot_v2 {
 	annibale_motion_snapshot_v1 sample;

@@ -306,9 +306,15 @@ int main(void) {
     assert(ssc_f32_bits_to_u32(0x7fc00000u, 100000u) == 0u);      /* NaN */
 
     _Static_assert(sizeof(struct annibale_environment_snapshot_v1) == 48, "environment snapshot ABI");
+    _Static_assert(sizeof(struct annibale_environment_snapshot_v2) == 144, "environment v2 ABI");
+    _Static_assert(sizeof(struct annibale_environment_edge_v1) == 16, "environment edge ABI");
     struct annibale_environment_snapshot_v1 env = {0};
     assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
     assert(env.als_received_at == 0 && env.prox_received_at == 0);
+    struct annibale_environment_snapshot_v2 env2 = {0};
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+    assert(env2.front.als_received_at == 0 && env2.front.prox_received_at == 0);
+    assert(env2.valid == 0 && env2.edge_count == 0 && env2.back_received_at == 0);
     struct annibale_sensors_state cal = { .prox_near_thresh = 1041 };
     assert(accel_ioctl(ANNIBALE_SENSORS_CALIBRATE, &cal) == 0);
     assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
@@ -392,6 +398,9 @@ int main(void) {
 
         assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
         assert(env.als_received_at == als_time && env.prox_received_at == clock_ticks);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+        assert((env2.valid & ANNIBALE_ENV_VALID_FRONT_ALS) != 0);
+        assert(env2.edge_count == 1 && env2.edges[0].near == 1 && env2.edges[0].sequence == 0);
         uint64_t near_time = clock_ticks++;
         struct pb_writer ew2 = { ep, sizeof(ep), 0, false };
         pb_put_tag(&ew2, 1u, 0u); pb_put_varint(&ew2, 0u);
@@ -407,6 +416,9 @@ int main(void) {
         qlen = build_qmi_ind(qmi, pb, plen);
         ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
         assert(sensor_state.sample.prox_near == 0u && sensor_state.sample.prox_distance_mm == 50u && sensor_state.sample.prox_raw == 0u);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
+        assert(env2.edge_count == 2 && env2.edges[0].near == 1 && env2.edges[1].near == 0);
+        assert(env2.edges[1].sequence == 1 && env2.edges[1].received_at == clock_ticks);
     }
 
     assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, &env) == 0);
@@ -729,7 +741,8 @@ def main() -> None:
     sensor_c = SENSORS_C.read_text()
     begin = sensor_c.index("\tcase ANNIBALE_SENSORS_GET_ACCEL_V1:")
     end = sensor_c.index("\tdefault:", begin)
-    env_state = sensor_c[sensor_c.index("enum environment_channel {"):sensor_c.index("static struct annibale_sensors_state sensor_state")]
+    env_begin = sensor_c.index("enum environment_channel {")
+    env_state = sensor_c[env_begin:sensor_c.index("static int say(", env_begin)]
     code = (
         HARNESS.replace("__ENV_CHANNELS__", env_state).replace("__ENV_POLL__", sensor_c[sensor_c.index("static void\nupdate_proximity_from_raw_locked("):sensor_c.index("void\nannibale_sensors_report(")]).replace("__SYSCTL_ALS__", sensor_c[sensor_c.index("static int\nsysctl_als_lux("):sensor_c.index("static int\nsysctl_prox_near(")]).replace("__SENSORS_H__", sensor_abi).replace("__INTENTS_INC__", INTENTS_INC.read_text())
         .replace("__IPCRTR_INC__", IPCRTR_INC.read_text())
