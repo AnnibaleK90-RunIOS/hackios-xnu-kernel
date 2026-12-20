@@ -579,6 +579,8 @@ mini_acm_handle_verify_acl(MiniACMState * st, const MiniACMCallbacks * cb, void 
 	if (clen > len - off) {
 		return kACMStatusInvalidParam;
 	}
+	const uint8_t *constraint = payload + off;
+	bool key_operation = false;
 	off += clen;
 	if (has_op) {
 		if (off + 4 > len) {
@@ -589,20 +591,33 @@ mini_acm_handle_verify_acl(MiniACMState * st, const MiniACMCallbacks * cb, void 
 		if (olen > len - off) {
 			return kACMStatusInvalidParam;
 		}
+		const uint8_t *operation = payload + off;
+		key_operation = (olen == 2 && (!memcmp(operation, "oe", 2) || !memcmp(operation, "od", 2))) ||
+		    (olen == 4 && !memcmp(operation, "odel", 4));
 		off += olen;
 	}
 	if (off + 5 > len) {
 		return kACMStatusInvalidParam;
 	}
 	off += 5; /* u8 preflight + u32 purpose */
-	if (!mini_acm_skip_params(payload, len, &off)) {
+	if (!mini_acm_skip_params(payload, len, &off) || off != len) {
 		return kACMStatusInvalidParam;
 	}
 
+	bool unconditional = false;
+	if (clen >= 2 && constraint[0] == 1) {
+		if (clen != 3 || constraint[1] != 1) {
+			return kACMStatusInvalidParam;
+		}
+		if (!key_operation || (constraint[2] != 1 && constraint[2] != 0xff)) {
+			return kACMStatusAccessDenied;
+		}
+		unconditional = true;
+	}
 	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
 	bool has_cred = false;
-	bool ok = false;
-	if (ctx != NULL) {
+	bool ok = unconditional;
+	if (!ok && ctx != NULL) {
 		ok = mini_acm_table_verifies_passcode(ctx->creds, kACMMaxCredsPerCtx, cb, cb_ctx, &has_cred);
 	}
 	if (!ok) {

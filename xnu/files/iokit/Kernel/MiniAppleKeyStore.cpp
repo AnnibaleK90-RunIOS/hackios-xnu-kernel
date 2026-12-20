@@ -21,6 +21,9 @@
 
 extern "C" void read_random(void * buffer, unsigned int numBytes);
 
+#include "MiniAKSRefKey.h"
+#include "MiniAKSRefStorage.h"
+
 enum {
 	kAKSOpenCheck           = 0x00,
 	kAKSCreateBag           = 0x02,         /* in: 7 scalars; out: handle */
@@ -46,6 +49,7 @@ enum {
 	kAKSGetExtendedState    = 0x23,         /* as kAKSGetDeviceState */
 	kAKSGeneration          = 0x28,
 	kAKSVerifyPasswordOpts  = 0x2a,         /* in: handle, isMemento, packedPtr, packedLen, isACM */
+	kAKSRefKey              = 0x2b,
 	kAKSAssertPromote       = 0x64,
 	kAKSAssertConsume       = 0x65,
 	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
@@ -55,6 +59,7 @@ enum {
 };
 
 static IOLock *gAKSLock;
+static IOLock *gRefLock;
 static MiniAKSState *gAKSState;
 static uint64_t gAKSLogged[4];   /* selectors already reported */
 
@@ -228,8 +233,11 @@ AppleKeyStoreUserClient::answer(IOExternalMethodArguments * args, const uint8_t 
 		}
 		ret = out->prepare();
 		if (ret == kIOReturnSuccess) {
-			out->writeBytes(0, bytes, length);
+			size_t written = out->writeBytes(0, bytes, length);
 			out->complete();
+			if (written != length) {
+				return kIOReturnIOError;
+			}
 			args->structureOutputDescriptorSize = (uint32_t) length;
 		}
 		return ret;
@@ -257,8 +265,11 @@ AppleKeyStoreUserClient::readStructInput(IOExternalMethodArguments * args,
 		if (ret != kIOReturnSuccess) {
 			return ret;
 		}
-		desc->readBytes(0, dst, len);
+		size_t actual = desc->readBytes(0, dst, len);
 		desc->complete();
+		if (actual != len) {
+			return kIOReturnIOError;
+		}
 		*outLen = len;
 		return kIOReturnSuccess;
 	}
@@ -677,6 +688,47 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		IOLockUnlock(gAKSLock);
 		return kIOReturnSuccess;
 
+	case kAKSRefKey: {
+		if (args->scalarInputCount != 1 || !in || in[0] != 0 || !gRefLock || !MiniAKSRef::isKeychainService()) {
+			return kIOReturnUnsupported;
+		}
+		uint8_t input[768], output[320], root[32];
+		size_t length = 0;
+		MiniAKSRef::Writer reply = {output, sizeof(output), 0};
+		MiniAKSRef::Request request = {};
+		IOReturn result = readStructInput(args, input, sizeof(input), &length);
+		if (!result) {
+			result = request.parse({input, length});
+		}
+		if (!result) {
+			IOLockLock(gRefLock);
+			IOLockLock(gAKSLock);
+			bool available = gAKSState->sys_loaded && gAKSState->bags[0].unlocked_since_boot;
+			IOLockUnlock(gAKSLock);
+			if (!available) {
+				result = kMiniAKSReturnNoPermission;
+			} else if (MiniAKSRef::loadKey(root, request.create)) {
+				result = kIOReturnIOError;
+			} else {
+				IOLockLock(gAKSLock);
+				result = gAKSState->bags[0].unlocked_since_boot ?
+				    MiniAKSRef::process(request, root, gAKSCallbacks, MiniAKSRef::cryptCTR, reply) : kMiniAKSReturnNoPermission;
+				IOLockUnlock(gAKSLock);
+			}
+			IOLockUnlock(gRefLock);
+		}
+		if (!result && reply.used) {
+			result = answer(args, output, reply.used);
+		} else {
+			args->structureOutputSize = 0;
+			args->structureOutputDescriptorSize = 0;
+		}
+		mini_aks_zero(root, sizeof(root));
+		mini_aks_zero(input, sizeof(input));
+		mini_aks_zero(output, sizeof(output));
+		return result;
+	}
+
 	case kAKSWrapKey: {
 		uint8_t wrapped[8 + 64];
 		size_t length = args->structureInputSize;
@@ -766,6 +818,9 @@ MiniAppleKeyStoreStart(void)
 {
 	if (gAKSLock == NULL) {
 		gAKSLock = IOLockAlloc();
+	}
+	if (gRefLock == NULL) {
+		gRefLock = IOLockAlloc();
 	}
 	if (gAKSState == NULL) {
 		gAKSState = (MiniAKSState *)IOMallocData(sizeof(MiniAKSState));

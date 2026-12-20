@@ -16,6 +16,9 @@ HARNESS = r'''
 #include <string.h>
 
 #include "MiniAppleKeyStoreCore.h"
+#include "MiniAKSRefKey.h"
+#include <CommonCrypto/CommonCryptor.h>
+#include <vector>
 
 static uint8_t gRngSeed = 1;
 static void test_rng(void * ctx, uint8_t * buf, size_t len) {
@@ -65,7 +68,96 @@ static uint64_t find_der_val(const uint8_t * der, size_t len, const char * targe
 	return 0;
 }
 
+using Buffer = std::vector<uint8_t>;
+
+static Buffer tlv(uint8_t tag, Buffer value) {
+	assert(value.size() < 256);
+	Buffer encoded{tag};
+	if (value.size() > 127) encoded.push_back(0x81);
+	encoded.push_back(value.size());
+	encoded.insert(encoded.end(), value.begin(), value.end());
+	return encoded;
+}
+
+static Buffer dictionary(std::initializer_list<std::pair<const char *, Buffer>> fields) {
+	Buffer body;
+	for (auto &field : fields) {
+		Buffer pair = tlv(12, Buffer(field.first, field.first + strlen(field.first)));
+		pair.insert(pair.end(), field.second.begin(), field.second.end());
+		Buffer sequence = tlv(48, pair);
+		body.insert(body.end(), sequence.begin(), sequence.end());
+	}
+	return tlv(49, body);
+}
+
+static bool host_ctr(const uint8_t *key, const uint8_t *iv, MiniAKSRef::Bytes input, uint8_t *output) {
+	CCCryptorRef cipher = nullptr;
+	assert(CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding,
+	    iv, key, 32, nullptr, 0, 0, kCCModeOptionCTR_BE, &cipher) == kCCSuccess);
+	size_t bytes = 0;
+	assert(CCCryptorUpdate(cipher, input.data, input.len, output, input.len, &bytes) == kCCSuccess);
+	CCCryptorRelease(cipher);
+	return bytes == input.len;
+}
+
+static void test_ref_key() {
+	using namespace MiniAKSRef;
+	uint8_t root[32], output[320];
+	test_rng(nullptr, root, sizeof(root));
+	Writer reply = {output, sizeof(output), 0};
+	auto call = [&](Buffer wire) -> int32_t {
+		Request request = {};
+		reply.used = 0;
+		int32_t status = request.parse({wire.data(), wire.size()});
+		return status ? status : process(request, root, kCB, host_ctr, reply);
+	};
+	Buffer allow{1,1,1}, deny{1,1,0}, op{12,2,'o','c'};
+	Buffer external = dictionary({{"acl", dictionary({{"dacl", allow}})}});
+	Buffer create = dictionary({{"acmh",tlv(4,Buffer(16,1))}, {"bc",{2,1,10}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}});
+	assert(create.size() == 83 && external.size() == 22);
+	assert(call(create) == 0);
+	Buffer blob(output, output + reply.used);
+	Buffer plain(32, 42);
+	Buffer encrypt = dictionary({{"rk",blob}, {"o", {12,2,'o','e'}}, {"d",tlv(4,plain)}});
+	assert(call(encrypt) == 0);
+	Buffer cipher(output, output + reply.used);
+	assert(call(encrypt) == 0 && memcmp(output, cipher.data(), cipher.size()));
+	auto read = [&]() { return call(dictionary({{"rk",blob}, {"o", {12,2,'o','d'}}, {"d",cipher}})); };
+	assert(read() == 0 && Buffer(output, output + reply.used) == tlv(4,plain));
+	assert(call(dictionary({{"rk",blob}, {"o", {12,4,'o','d','e','l'}}})) == 0 && !reply.used);
+	assert(call(dictionary({{"o",{12,4,'o','c','w','e'}}, {"bc",{2,1,10}}, {"kt",{2,1,0}},
+	    {"ed",external}, {"d",tlv(4,plain)}})) == 0);
+	Bytes pair, sealed, created;
+	Bytes combined{output, reply.used};
+	assert(combined.unpack(48, pair) && pair.take(4, sealed) && pair.take(4, created) && !pair.len);
+	blob.assign(created.data, created.data + created.len);
+	cipher.assign(sealed.data, sealed.data + sealed.len);
+	assert(read() == 0 && Buffer(output, output + reply.used) == tlv(4,plain));
+	root[0] ^= 1;
+	assert(read() == decodeError && !reply.used);
+	root[0] ^= 1;
+	for (size_t index = 2; index < cipher.size(); index++) {
+		cipher[index] ^= 1;
+		assert(read() == decodeError && !reply.used);
+		cipher[index] ^= 1;
+	}
+	blob.back() ^= 1;
+	assert(read() == decodeError);
+	assert(call(create) == 0);
+	blob.assign(output, output + reply.used);
+	assert(read() == decodeError);
+	for (auto acl : {dictionary({{"dacl",deny}}), dictionary({{"dacl",allow},{"od",deny}}),
+	    dictionary({{"dacl",allow},{"dacl",allow}}), dictionary({{"od",allow}}), dictionary({{"prp",allow}}),
+	    dictionary({{"oe", dictionary({{"pk",allow}})}})}) {
+		assert(call(dictionary({{"bc",{2,1,10}}, {"ed",dictionary({{"acl",acl}})}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	}
+	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
+	create.pop_back();
+	assert(call(create) == invalid);
+}
+
 int main(void) {
+	test_ref_key();
 	/* 1. SHA-256 ("abc") RFC 6234 vector */
 	uint8_t h[32];
 	mini_aks_sha256((const uint8_t *)"abc", 3, h);

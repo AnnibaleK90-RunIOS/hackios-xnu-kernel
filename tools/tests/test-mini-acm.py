@@ -324,6 +324,28 @@ int main(void) {
 		olen = sizeof(resp);
 		rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
 		assert(rc == 0 && olen == 24 && mini_acm_rd32(resp) == 0);
+
+		mini_acm_wr32(acl32 + 16, 3);
+		memset(acl32 + 20, 1, 3);
+		mini_acm_wr32(acl32 + 23, 2);
+		memcpy(acl32 + 27, "oe", 2);
+		auto check_acl = [&](size_t size) {
+			rlen = build_cmd(req, kACMCmdVerifyAclConstraintForOp, acl32, size);
+			olen = sizeof(resp);
+			return mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
+		};
+		assert(check_acl(sizeof(acl32)) == 0 && mini_acm_rd32(resp) == 1);
+		assert(check_acl(sizeof(acl32) - 1) == kACMStatusInvalidParam);
+		acl32[28] = 'd';
+		assert(check_acl(sizeof(acl32)) == 0 && mini_acm_rd32(resp) == 1);
+		acl32[28] = 'x';
+		assert(check_acl(sizeof(acl32)) == kACMStatusAccessDenied);
+		acl32[28] = 'e';
+		memcpy(acl32, h1, 16);
+		acl32[22] = 0;
+		assert(check_acl(sizeof(acl32)) == kACMStatusAccessDenied);
+		acl32[21] = 2;
+		assert(check_acl(sizeof(acl32)) == kACMStatusInvalidParam);
 	}
 
 	/* 9. Context SetData / GetData (flags=1 size probe + flags=0 read) / CopyData */

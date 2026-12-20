@@ -294,6 +294,8 @@ mini_aks_hmac_sha256(const uint8_t * key, size_t key_len,
 	mini_aks_zero(kbuf, sizeof(kbuf));
 	mini_aks_zero(pad, sizeof(pad));
 	mini_aks_zero(inner, sizeof(inner));
+	mini_aks_zero(&ictx, sizeof(ictx));
+	mini_aks_zero(&octx, sizeof(octx));
 }
 
 static inline void
