@@ -26,6 +26,7 @@ constexpr uint32_t BBB_SAHARA = 0;
 static const struct { const char *name; } bbb_channels[] = {{"test"}};
 static void IOLog(const char *, ...) {}
 static void bb_sahara_open(uint32_t) {}
+static void bb_owner_closed(uint32_t, void *) {}
 static bool held;
 static void (*on_sleep)(), (*on_prepare)();
 static unsigned sleep_calls, live_memory, pending_completions;
@@ -149,7 +150,7 @@ static IOReturn submit_async_read(AppleBasebandPCIUserClient &client) {
 static void enqueue_frame(uint8_t value = 0x5a, int slot = -1, uint64_t generation = 0) {
     auto *data = static_cast<uint8_t *>(malloc(1));
     *data = value;
-    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation};
+    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation, nullptr};
 }
 static void abort_first() { first.cancelReads(false); }
 
@@ -281,7 +282,7 @@ def main():
                       excerpt(bridge, "#define BB_FRAME_MAX", "namespace {"),
                       excerpt(bridge, "struct bb_frame {", "struct bb_tx {"),
                       "static bb_channel bb_ch[BBB_CHANNEL_COUNT];\nstatic bbq_bridge bb_qmux;",
-                      excerpt(bridge, "static bb_frame\nbb_pop", "static uint32_t\nbb_qmux_channel"),
+                      excerpt(bridge, "static bool\nbb_frame_current", "static uint32_t\nbb_qmux_channel"),
                       excerpt(bridge, "static bool\nbb_finish_read", "/* ------------------------------------------------------------------ user memory"),
                       excerpt(clients, "void\nAppleBasebandPCIUserClient::cancelReads", "IOReturn\nAppleBasebandPCIUserClient::clientClose"),
                       excerpt(clients, "IOReturn\nAppleBasebandPCIUserClient::read(", "/* IOABPClass::readRegister"),
