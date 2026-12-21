@@ -266,9 +266,6 @@ annibale_bt_uart_park(vm_offset_t tlmm_base)
 	pins(tlmm_base + 0x1000UL * PIN_FIRST, false);
 }
 
-#define SE14_GIC_SPI_ID 0x1cdu
-#define SE14_GIC_INTID  (32u + SE14_GIC_SPI_ID)
-
 bool
 annibale_bt_uart_open(void)
 {
@@ -544,10 +541,11 @@ annibale_bt_uart_irq_clear(void)
 }
 
 /* Polled bring_up() runs without SE14 IRQs; attach SPI 493 only once bt_pump_thread is live. */
+static volatile int uart_irq_attached;
+
 void
 annibale_bt_uart_enable_irq(void)
 {
-	static int irq_attached;
 	extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
 	    void (*handler)(void *context, uint32_t intid), void *context);
 
@@ -557,12 +555,25 @@ annibale_bt_uart_enable_irq(void)
 	wr(se + SE_GENI_M_IRQ_EN, 0);
 	wr(se + SE_GENI_S_IRQ_EN, 0xffffffffu);
 	wr(se + SE_IRQ_EN, rd(se + SE_IRQ_EN) | 0xf);
-	if (!__atomic_exchange_n(&irq_attached, 1, __ATOMIC_ACQ_REL)) {
-		if (gic_v3_spi_attach(SE14_GIC_INTID, false, annibale_bt_uart_isr, NULL) == KERN_SUCCESS) {
-			bt_say("bt: attached to GIC SPI 0x1cd (INTID %u)\n", SE14_GIC_INTID);
-		} else {
-			bt_say("bt: warning: failed to attach to GIC SPI 0x1cd (INTID %u)\n", SE14_GIC_INTID);
-		}
+	if (__atomic_load_n(&uart_irq_attached, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (gic_v3_spi_attach(ANNIBALE_BT_UART_INTID, false, annibale_bt_uart_isr, NULL) == KERN_SUCCESS) {
+		__atomic_store_n(&uart_irq_attached, 1, __ATOMIC_RELEASE);
+		bt_say("bt: attached to GIC SPI %#x (INTID %u)\n", ANNIBALE_BT_UART_SPI_ID, ANNIBALE_BT_UART_INTID);
+	} else {
+		bt_say("bt: warning: failed to attach to GIC SPI %#x (INTID %u); polling continues\n",
+		    ANNIBALE_BT_UART_SPI_ID, ANNIBALE_BT_UART_INTID);
+	}
+}
+
+void
+annibale_bt_uart_unmask_irq(void)
+{
+	extern void gic_v3_spi_unmask(uint32_t intid);
+
+	if (__atomic_load_n(&uart_irq_attached, __ATOMIC_ACQUIRE)) {
+		gic_v3_spi_unmask(ANNIBALE_BT_UART_INTID);
 	}
 }
 

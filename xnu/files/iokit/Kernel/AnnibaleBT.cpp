@@ -20,6 +20,7 @@ extern "C" void AnnibaleBTStart(const char * bsdname, const uint8_t * address);
 extern "C" void AnnibaleBTGetAddress(uint8_t out[6]);
 extern "C" void AnnibaleBTSetAddress(const uint8_t * address);
 extern "C" void AnnibaleBTSetPowerState(bool on);
+extern "C" void AnnibaleBTSetTransportSpeed(uint32_t baud);
 extern "C" void AnnibaleDiskStart(uint64_t size_bytes);
 
 class AnnibaleBT : public IOService
@@ -72,6 +73,17 @@ bt_set_address(AnnibaleBT * bt, const uint8_t * address)
 	bt->setProperty("bluetooth-mac", mac);
 	bt->setProperty("Local-BD-ADDR", mac);
 	mac->release();
+}
+
+static void
+bt_set_u32_data(AnnibaleBT * bt, const char * name, uint32_t value)
+{
+	OSData * data = OSData::withBytes(&value, sizeof(value));
+
+	if (data != NULL) {
+		bt->setProperty(name, data);
+		data->release();
+	}
 }
 
 static void
@@ -139,6 +151,7 @@ AnnibaleBTStart(const char * bsdname, const uint8_t * address)
 		bt->setProperty("BluetoothTransport", s);
 		s->release();
 	}
+	bt_set_u32_data(bt, "transport-encoding", 1);
 	if (address != NULL) {
 		memcpy(initial, address, 6);
 	} else {
@@ -198,6 +211,16 @@ AnnibaleBTSetPowerState(bool on)
 	}
 	gAnnibaleBT->setProperty("bluetooth-active", on ? kOSBooleanTrue : kOSBooleanFalse);
 	IOLog("AnnibaleBT: power state updated to %s (DevicePowerState=%u)\n", on ? "ON" : "OFF", on ? 1u : 0u);
+}
+
+void
+AnnibaleBTSetTransportSpeed(uint32_t baud)
+{
+	if (gAnnibaleBT == NULL) {
+		return;
+	}
+	bt_set_u32_data(gAnnibaleBT, "transport-speed", baud);
+	IOLog("AnnibaleBT: transport-speed updated to %u\n", baud);
 }
 
 static AppleAPFSVolume *

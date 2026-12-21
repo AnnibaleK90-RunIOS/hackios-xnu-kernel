@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HCI_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_hci.c"
 IOS_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_ios.c"
+IOS_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_skywalk_state.inc"
 PRIVATE_H = ROOT / "xnu/files/bsd/dev/annibale/annibale_bt_private.h"
 
 HARNESS = r"""
@@ -210,23 +211,40 @@ typedef void *lck_mtx_t;
 typedef void *kern_nexus_provider_t;
 typedef void *kern_nexus_t;
 typedef void *kern_channel_t;
+typedef void *kern_channel_ring_t;
 typedef void *kern_pbufpool_t;
 typedef void *proc_t;
 typedef uint32_t nexus_port_t;
+typedef int boolean_t;
+#define PZERO 0
 struct selinfo { int dummy; };
 struct edit { uint32_t at; uint8_t value; };
 
 static uint8_t bt_ring_mem[BT_RING];
 static uint8_t *bt_ring = bt_ring_mem;
 static uint32_t bt_ring_in, bt_ring_out, bt_ring_staged;
+static uint8_t bt_h4_type;
+static uint32_t bt_h4_hdr_pos, bt_h4_rem, bt_h4_len_lo;
+static bool bt_h4_discard;
 static lck_mtx_t bt_ring_lock_obj;
 static lck_mtx_t *bt_ring_lock = &bt_ring_lock_obj;
 static struct selinfo bt_sel;
 static int bt_serving = 1;
 static bool bt_ibs_asleep;
+static uint64_t bt_stat_host_tx_bytes, bt_stat_wire_tx_bytes, bt_stat_wire_rx_bytes;
+static uint64_t bt_stat_host_tx_frames, bt_stat_rx_frames, bt_stat_local_replies;
+static uint64_t bt_stat_bad_h4, bt_stat_stale_bytes, bt_stat_session_drops;
+static uint64_t bt_stat_cmd_tx, bt_stat_acl_tx, bt_stat_sco_tx;
+static uint64_t bt_stat_event_rx, bt_stat_acl_rx, bt_stat_sco_rx, bt_stat_acl_completed;
+static uint32_t bt_stat_last_opcode, bt_stat_last_status;
 @BAUD_STATE@
 static kern_pbufpool_t btsk_rx_pp;
+static kern_pbufpool_t btsk_pending_pp;
 static kern_channel_t btsk_active_ch;
+static kern_channel_t btsk_pending_ch;
+static void *btsk_txring, *btsk_rxring;
+static uint32_t btsk_session, btsk_busy;
+static bool btsk_closing;
 static volatile int btsk_up, bt_kctl_up;
 
 static uint8_t mock_uart_rx[8192];
@@ -247,6 +265,10 @@ static void lck_mtx_unlock(lck_mtx_t *l) {
 }
 static void wakeup(void *ch) { (void)ch; }
 static void selwakeup(struct selinfo *s) { (void)s; }
+static int msleep(void *ch, lck_mtx_t *l, int pri, const char *w, void *t) {
+    (void)ch; (void)l; (void)pri; (void)w; (void)t; return 0;
+}
+static int kern_channel_notify(void *ring, unsigned flags) { (void)ring; (void)flags; return 0; }
 static uint64_t ticks;
 static void (*on_delay)(void);
 static uint64_t mach_absolute_time(void) { return ticks; }
@@ -259,7 +281,6 @@ static void delay_for_interval(uint64_t n, uint64_t u) {
         f();
     }
 }
-static void btsk_kick(void) {}
 static bool PE_parse_boot_argn(const char *k, void *v, int sz) { (void)k; (void)v; (void)sz; return false; }
 static bool PE_parse_boot_arg_str(const char *k, char *v, int sz) { (void)k; (void)v; (void)sz; return false; }
 static uint32_t annibale_bt_uart_poll(void) { return mock_uart_rx_len; }
@@ -303,6 +324,11 @@ static errno_t kern_nexus_get_pbufpool(kern_nexus_t nx, kern_pbufpool_t *tx, ker
     (void)nx; *tx = (void *)0x1001; *rx = (void *)0x1002; return 0;
 }
 static void AnnibaleBTGetAddress(uint8_t out[6]) { memcpy(out, mock_bd_addr, 6); }
+static errno_t bt_sk_pre_connect(kern_nexus_t, nexus_port_t, kern_channel_t, void **);
+static errno_t bt_sk_connected(kern_channel_t);
+static void bt_sk_pre_disconnect(kern_channel_t);
+static void bt_sk_disconnected(kern_channel_t);
+static void btsk_kick(void) {}
 
 @IOS_FUNCS@
 @NVM_EDITS@
@@ -399,20 +425,57 @@ static void check_baud_ownership(void) {
 
 
 int main(void) {
-    /* 1. Old Skywalk channel disconnect must not clobber new live session. */
+    /* 1. One Skywalk session owns the stream; an old delayed close cannot clobber its successor. */
     void *ch_ctx = NULL;
     kern_channel_t ch1 = (kern_channel_t)0x1111, ch2 = (kern_channel_t)0x2222;
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch1, &ch_ctx) == 0);
+    assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == EBUSY);
     assert(btsk_connected(NULL, NULL, ch1) == 0 && btsk_up == 1 && btsk_rx_pp != NULL && btsk_active_ch == ch1);
+    btsk_pre_disconnect(NULL, NULL, ch1);
+    assert(btsk_up == 0 && btsk_closing);
+    btsk_disconnected(NULL, NULL, ch1);
+    assert(btsk_up == 0 && btsk_rx_pp == NULL && btsk_active_ch == NULL);
     assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == 0);
     assert(btsk_connected(NULL, NULL, ch2) == 0 && btsk_active_ch == ch2);
     btsk_pre_disconnect(NULL, NULL, ch1);
     btsk_disconnected(NULL, NULL, ch1);
     assert(btsk_up == 1 && btsk_rx_pp != NULL && btsk_active_ch == ch2);
     btsk_pre_disconnect(NULL, NULL, ch2);
-    assert(btsk_up == 0);
     btsk_disconnected(NULL, NULL, ch2);
     assert(btsk_up == 0 && btsk_rx_pp == NULL && btsk_active_ch == NULL);
+
+    /* A closed session drops published replies and skips the remaining old wire frame. */
+    assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch1, &ch_ctx) == 0);
+    assert(btsk_connected(NULL, NULL, ch1) == 0);
+    const uint8_t old_event[] = {4, 0x0e, 4, 1, 0x03, 0x0c, 0};
+    const uint8_t old_partial[] = {2, 1, 0, 6, 0, 0xaa};
+    assert(bt_answer_vendor((const uint8_t[]){1, 0x5b, 0x0c, 1, 1}, 5) == 1);
+    assert(bt_ring_used() == 7);
+    memcpy(mock_uart_rx, old_partial, sizeof(old_partial));
+    mock_uart_rx_len = sizeof(old_partial);
+    bt_ring_fill();
+    assert(bt_h4_rem == 5);
+    btsk_pre_disconnect(NULL, NULL, ch1);
+    btsk_disconnected(NULL, NULL, ch1);
+    assert(bt_ring_used() == 0 && bt_h4_discard);
+    const uint8_t old_tail[] = {1, 2, 3, 4, 5};
+    memcpy(mock_uart_rx, old_tail, sizeof(old_tail));
+    memcpy(mock_uart_rx + sizeof(old_tail), old_event, sizeof(old_event));
+    mock_uart_rx_len = sizeof(old_tail) + sizeof(old_event);
+    bt_ring_fill();
+    assert(!bt_h4_discard && bt_ring_used() == sizeof(old_event));
+    assert(btsk_pre_connect(NULL, NULL, NULL, 0, ch2, &ch_ctx) == 0);
+    assert(btsk_connected(NULL, NULL, ch2) == 0);
+    assert(bt_ring_used() == 0);
+    const uint8_t new_event[] = {4, 0x0e, 4, 1, 0x03, 0x0c, 0};
+    memcpy(mock_uart_rx, new_event, sizeof(new_event));
+    mock_uart_rx_len = sizeof(new_event);
+    bt_ring_fill();
+    assert(bt_ring_used() == sizeof(new_event));
+    assert(bt_ring_peek(consumed, sizeof(new_event)) == sizeof(new_event));
+    assert(!memcmp(consumed, new_event, sizeof(new_event)));
+    btsk_pre_disconnect(NULL, NULL, ch2);
+    btsk_disconnected(NULL, NULL, ch2);
 
     /* 2. H4 ACL full 16-bit length (4096 bytes = 0x1000) preserves embedded IBS bytes. */
     bt_ring_in = bt_ring_staged = bt_ring_out = 0;
@@ -423,6 +486,14 @@ int main(void) {
     mock_uart_writes = 0;
     bt_ring_fill();
     assert(bt_ring_used() == 4101u && mock_uart_writes == 0);
+
+    /* Number Of Completed Packets returns controller credits without changing the packet byte stream. */
+    const uint8_t completed[] = {0x04, 0x13, 0x05, 0x01, 0x01, 0x20, 0x34, 0x02};
+    bt_ring_in = bt_ring_staged = bt_ring_out = 0;
+    memcpy(mock_uart_rx, completed, sizeof(completed));
+    mock_uart_rx_len = sizeof(completed);
+    bt_ring_fill();
+    assert(bt_stat_acl_completed == 0x234u);
 
     /* A normal ACL arrives in two UART reads, with a local command reply between them. */
     const uint8_t acl[] = {0x02, 0x40, 0x20, 0x06, 0, 1, 2, 3, 4, 5, 6};
@@ -518,11 +589,17 @@ def main() -> int:
     functions = "\n".join(cut_function(text, name) for name in ("hci_deadline", "hci_event", "hci_send", "hci_cmd"))
     source = HARNESS.replace("@DEFINES@", defines).replace("@FUNCTION@", functions)
     ios_text = IOS_C.read_text()
+    ios_inc = IOS_INC.read_text()
     ring_define = re.search(r"^#define BT_RING\s+.*$", ios_text, re.M).group(0)
-    ios_funcs = "\n".join(cut_function(ios_text, fn) for fn in (
-        "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_fill",
-        "bt_wake_locked", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
-        "btsk_pre_disconnect", "btsk_disconnected", "bt_change_baud", "bt_answer_vendor", "bt_ios_put", "bt_ring_peek"))
+    ios_funcs = "\n".join(
+        cut_function(ios_text, fn) for fn in (
+            "bt_ring_used", "bt_finish_wire_frame", "bt_insert_reply", "bt_ring_drop_session_locked",
+            "bt_ring_fill", "bt_wake_locked", "bt_uart_send_locked", "btsk_pre_connect", "btsk_connected",
+            "btsk_pre_disconnect", "btsk_disconnected", "bt_change_baud", "bt_answer_vendor", "bt_ios_put",
+            "bt_ring_peek")) + "\n" + "\n".join(
+        cut_function(ios_inc, fn) for fn in (
+            "bt_sk_enter", "bt_sk_leave", "bt_sk_kick", "bt_sk_pre_connect", "bt_sk_connected",
+            "bt_sk_pre_disconnect", "bt_sk_disconnected"))
     state = ios_text[ios_text.index("enum bt_baud_owner {"):ios_text.index("SYSCTL_INT", ios_text.index("enum bt_baud_owner {"))]
     ios_source = IOS_HARNESS.replace("@BAUD_STATE@", state).replace("@BT_RING_DEFINE@", ring_define).replace("@IOS_FUNCS@", ios_funcs).replace("@NVM_EDITS@", cut_function(text, "nvm_edits"))
     with tempfile.TemporaryDirectory() as td:

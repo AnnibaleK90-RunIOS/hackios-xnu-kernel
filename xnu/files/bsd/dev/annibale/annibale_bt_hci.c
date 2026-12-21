@@ -607,9 +607,17 @@ static bool
 select_download_rate(void)
 {
 	uint32_t baud = BT_BAUD;
+	uint32_t steps = 0;
 	uint8_t param = QCA_BAUDRATE_3000000;
 
-	if (!PE_parse_boot_argn("bt_baud", &baud, sizeof(baud)) || baud != BT_BAUD_HIGH) {
+	if (PE_parse_boot_argn("bt_baud", &baud, sizeof(baud)) && baud != BT_BAUD_HIGH) {
+		return true;
+	}
+	if (baud != BT_BAUD_HIGH &&
+	    (PE_parse_boot_argn("bt", &steps, sizeof(steps)) && steps == 4)) {
+		baud = BT_BAUD_HIGH;
+	}
+	if (baud != BT_BAUD_HIGH) {
 		return true;
 	}
 	uint32_t soc = chip.soc;

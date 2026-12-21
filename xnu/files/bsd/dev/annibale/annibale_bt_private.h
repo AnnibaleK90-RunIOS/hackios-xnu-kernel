@@ -18,6 +18,8 @@
 #define BT_BAUD_HIGH            3000000u
 #define QCA_BAUDRATE_115200     0x00
 #define QCA_BAUDRATE_3000000    0x0e
+#define ANNIBALE_BT_UART_SPI_ID 0x1cdu
+#define ANNIBALE_BT_UART_INTID  (32u + ANNIBALE_BT_UART_SPI_ID)
 
 /* clocks, pins and the engine's own checks (protocol, FIFO interface); false after saying why */
 bool annibale_bt_uart_open(void);
@@ -33,6 +35,7 @@ bool annibale_bt_uart_write(const uint8_t *data, uint32_t length);
 uint32_t annibale_bt_uart_poll(void);
 void annibale_bt_uart_irq_clear(void);
 void annibale_bt_uart_enable_irq(void);
+void annibale_bt_uart_unmask_irq(void);
 /* the received bytes nobody has taken yet, oldest first; valid until the next poll or take */
 const uint8_t *annibale_bt_uart_rx(uint32_t *length);
 void annibale_bt_uart_take(uint32_t length);

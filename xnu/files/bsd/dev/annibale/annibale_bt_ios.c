@@ -35,6 +35,7 @@
 
 extern void AnnibaleBTStart(const char *bsdname, const uint8_t *address);
 extern void AnnibaleBTSetAddress(const uint8_t *address);
+extern void AnnibaleBTSetTransportSpeed(uint32_t baud);
 
 SYSCTL_DECL(_kern_annibale);
 
@@ -47,12 +48,23 @@ SYSCTL_DECL(_kern_annibale);
 static uint8_t *bt_ring;
 /* [out, in) is readable; [in, staged) is the controller's unfinished H4 frame. */
 static uint32_t bt_ring_in, bt_ring_out, bt_ring_staged;
+static uint8_t bt_h4_type;
+static uint32_t bt_h4_hdr_pos, bt_h4_rem, bt_h4_len_lo;
+static bool bt_h4_discard;
 static lck_mtx_t *bt_ring_lock;
 static struct selinfo bt_sel;
 static int bt_serving;
 static int bt_ended;                    /* the bring-up thread finished without serving: nothing will come */
 static bool bt_ibs_asleep;
 static volatile uint32_t bt_irq_event;
+static uint64_t bt_stat_irq_events, bt_stat_pumps;
+static uint64_t bt_stat_host_tx_bytes, bt_stat_wire_tx_bytes, bt_stat_wire_rx_bytes;
+static uint64_t bt_stat_host_tx_frames, bt_stat_rx_frames, bt_stat_local_replies;
+static uint64_t bt_stat_bad_h4, bt_stat_stale_bytes, bt_stat_session_drops;
+static uint64_t bt_stat_rx_attach_fail, bt_stat_tx_bad_packets;
+static uint64_t bt_stat_cmd_tx, bt_stat_acl_tx, bt_stat_sco_tx;
+static uint64_t bt_stat_event_rx, bt_stat_acl_rx, bt_stat_sco_rx, bt_stat_acl_completed;
+static uint32_t bt_stat_last_opcode, bt_stat_last_status;
 
 /* Protected by bt_ring_lock. HCI Command Complete carries only the opcode. */
 enum bt_baud_owner { BAUD_IDLE, BAUD_WAITING, BAUD_LATE };
@@ -97,6 +109,7 @@ bt_finish_wire_frame(void)
 	/* Frame diagnostics use H4 headers, never bytes from an ACL payload. */
 	static uint32_t said_refused, said_adv, said_acl;
 	uint8_t p[7];
+	bt_stat_rx_frames++;
 	if (n >= sizeof(p)) {
 		for (unsigned i = 0; i < sizeof(p); i++) {
 			p[i] = bt_ring[(start + i) % BT_RING];
@@ -126,6 +139,30 @@ bt_finish_wire_frame(void)
 		} else if (p[0] == 2 && said_acl++ < 20) {
 			bt_say("bt: ACL data packet (handle %#x, length %u)\n", (p[1] | p[2] << 8) & 0xfff, p[3] | p[4] << 8);
 		}
+		if (p[0] == 4 && p[1] == 0x0e && n >= 7) {
+			bt_stat_last_opcode = p[4] | (uint32_t)p[5] << 8;
+			bt_stat_last_status = p[6];
+		} else if (p[0] == 4 && p[1] == 0x0f && n >= 7) {
+			bt_stat_last_opcode = p[5] | (uint32_t)p[6] << 8;
+			bt_stat_last_status = p[3];
+		} else if (p[0] == 4 && p[1] == 0x13 && p[2] >= 1 &&
+		    p[2] == 1u + 4u * p[3] && n >= 4u + 4u * p[3]) {
+			uint32_t completed = 0;
+
+			for (unsigned i = 0; i < p[3]; i++) {
+				uint32_t at = start + 4u + 4u * i + 2u;
+
+				completed += bt_ring[at % BT_RING] | (uint32_t)bt_ring[(at + 1) % BT_RING] << 8;
+			}
+			bt_stat_acl_completed += completed;
+		}
+		if (p[0] == 2) {
+			bt_stat_acl_rx++;
+		} else if (p[0] == 3) {
+			bt_stat_sco_rx++;
+		} else if (p[0] == 4) {
+			bt_stat_event_rx++;
+		}
 	}
 	bt_baud_skip_partial = false;
 	bt_ring_in = bt_ring_staged;
@@ -153,6 +190,21 @@ bt_insert_reply(const uint8_t *reply, uint32_t length)
 	return 1;
 }
 
+static void
+bt_ring_drop_session_locked(void)
+{
+	uint32_t dropped = bt_ring_staged - bt_ring_out;
+
+	if (bt_h4_type != 0 || bt_h4_rem != 0) {
+		bt_h4_discard = true;
+	}
+	if (dropped != 0) {
+		bt_stat_stale_bytes += dropped;
+		bt_stat_session_drops++;
+	}
+	bt_ring_in = bt_ring_out = bt_ring_staged = 0;
+}
+
 /*
  * Move bytes from SE14's receive buffer into bt_ring under bt_ring_lock, tracking H4 packet boundaries
  * so single-byte Qualcomm In-Band Sleep indicators (0xfc/0xfd/0xfe) or line noise between packets are
@@ -161,43 +213,55 @@ bt_insert_reply(const uint8_t *reply, uint32_t length)
 static void
 bt_ring_fill(void)
 {
-	static uint8_t h4_type;
-	static uint32_t h4_hdr_pos, h4_rem, h4_len_lo;
 	static uint32_t ibs_said;
 	uint32_t have = 0;
 	const uint8_t *rx;
 	bool send_wake_ack = false;
+	uint32_t polled;
 
-	(void)annibale_bt_uart_poll();
+	polled = annibale_bt_uart_poll();
+	bt_stat_wire_rx_bytes += polled;
 	rx = annibale_bt_uart_rx(&have);
 	uint32_t consumed = 0;
-	while (consumed < have && bt_ring_staged - bt_ring_out < BT_RING) {
+	while (consumed < have && (bt_h4_discard || bt_ring_staged - bt_ring_out < BT_RING)) {
 		uint8_t b = rx[consumed++];
 
-		if (h4_rem != 0) {
-			bt_ring[bt_ring_staged++ % BT_RING] = b;
-			if (--h4_rem == 0) {
-				bt_finish_wire_frame();
+		if (bt_h4_rem != 0) {
+			if (!bt_h4_discard) {
+				bt_ring[bt_ring_staged++ % BT_RING] = b;
+			}
+			if (--bt_h4_rem == 0) {
+				if (bt_h4_discard) {
+					bt_h4_discard = false;
+				} else {
+					bt_finish_wire_frame();
+				}
 			}
 			continue;
 		}
-		if (h4_type != 0) {
-			bt_ring[bt_ring_staged++ % BT_RING] = b;
-			h4_hdr_pos++;
-			if (h4_type == 0x04 && h4_hdr_pos == 2) {
-				h4_rem = b;
-				h4_type = 0;
-			} else if (h4_type == 0x02 && h4_hdr_pos == 3) {
-				h4_len_lo = b;
-			} else if (h4_type == 0x02 && h4_hdr_pos == 4) {
-				h4_rem = h4_len_lo | ((uint32_t)b << 8);
-				h4_type = 0;
-			} else if (h4_type == 0x03 && h4_hdr_pos == 3) {
-				h4_rem = b;
-				h4_type = 0;
+		if (bt_h4_type != 0) {
+			if (!bt_h4_discard) {
+				bt_ring[bt_ring_staged++ % BT_RING] = b;
 			}
-			if (h4_type == 0 && h4_rem == 0) {
-				bt_finish_wire_frame();
+			bt_h4_hdr_pos++;
+			if (bt_h4_type == 0x04 && bt_h4_hdr_pos == 2) {
+				bt_h4_rem = b;
+				bt_h4_type = 0;
+			} else if (bt_h4_type == 0x02 && bt_h4_hdr_pos == 3) {
+				bt_h4_len_lo = b;
+			} else if (bt_h4_type == 0x02 && bt_h4_hdr_pos == 4) {
+				bt_h4_rem = bt_h4_len_lo | ((uint32_t)b << 8);
+				bt_h4_type = 0;
+			} else if (bt_h4_type == 0x03 && bt_h4_hdr_pos == 3) {
+				bt_h4_rem = b;
+				bt_h4_type = 0;
+			}
+			if (bt_h4_type == 0 && bt_h4_rem == 0) {
+				if (bt_h4_discard) {
+					bt_h4_discard = false;
+				} else {
+					bt_finish_wire_frame();
+				}
 			}
 			continue;
 		}
@@ -221,14 +285,17 @@ bt_ring_fill(void)
 			continue;
 		}
 		if (b == 0x04 || b == 0x02 || b == 0x03) {
-			bt_ring[bt_ring_staged++ % BT_RING] = b;
-			h4_type = b;
-			h4_hdr_pos = 0;
+			if (!bt_h4_discard) {
+				bt_ring[bt_ring_staged++ % BT_RING] = b;
+			}
+			bt_h4_type = b;
+			bt_h4_hdr_pos = 0;
 			continue;
 		}
 		if (ibs_said++ < 8) {
 			bt_say("bt: dropped non-H4 byte %#04x at packet boundary\n", b);
 		}
+		bt_stat_bad_h4++;
 	}
 	if (consumed != 0) {
 		annibale_bt_uart_take(consumed);
@@ -261,6 +328,9 @@ bt_uart_send_locked(const uint8_t *data, uint32_t len)
 	}
 	bt_wake_locked();
 	bool ok = annibale_bt_uart_write(data, len);
+	if (ok) {
+		bt_stat_wire_tx_bytes += len;
+	}
 	bt_ring_fill();
 	lck_mtx_unlock(bt_ring_lock);
 	return ok ? 0 : EIO;
@@ -282,6 +352,70 @@ static uint32_t btsk_said;
 static errno_t bt_ios_put(const uint8_t *p, uint32_t n);
 static uint32_t bt_ring_peek(uint8_t *p, uint32_t most);
 
+#include "annibale_bt_skywalk_state.inc"
+
+static int
+sysctl_btstat SYSCTL_HANDLER_ARGS
+{
+	char text[1024];
+	uint64_t host_tx_bytes, wire_tx_bytes, wire_rx_bytes, host_tx_frames, rx_frames;
+	uint64_t local_replies, bad_h4, stale_bytes, session_drops, rx_attach_fail, tx_bad_packets;
+	uint64_t cmd_tx, acl_tx, sco_tx, event_rx, acl_rx, sco_rx, acl_completed;
+	uint32_t session = 0, last_opcode = 0, last_status = 0;
+	uint32_t spec[3] = { 0, 0, 0 };
+	uint64_t actual0, actual1, actual2;
+
+	lck_mtx_lock(bt_ring_lock);
+	host_tx_bytes = bt_stat_host_tx_bytes;
+	wire_tx_bytes = bt_stat_wire_tx_bytes;
+	wire_rx_bytes = bt_stat_wire_rx_bytes;
+	host_tx_frames = bt_stat_host_tx_frames;
+	rx_frames = bt_stat_rx_frames;
+	local_replies = bt_stat_local_replies;
+	bad_h4 = bt_stat_bad_h4;
+	stale_bytes = bt_stat_stale_bytes;
+	session_drops = bt_stat_session_drops;
+	rx_attach_fail = bt_stat_rx_attach_fail;
+	tx_bad_packets = bt_stat_tx_bad_packets;
+	cmd_tx = bt_stat_cmd_tx;
+	acl_tx = bt_stat_acl_tx;
+	sco_tx = bt_stat_sco_tx;
+	event_rx = bt_stat_event_rx;
+	acl_rx = bt_stat_acl_rx;
+	sco_rx = bt_stat_sco_rx;
+	acl_completed = bt_stat_acl_completed;
+	last_opcode = bt_stat_last_opcode;
+	last_status = bt_stat_last_status;
+	session = btsk_session;
+	memcpy(spec, bt_spec_requested, sizeof(spec));
+	actual0 = btsk_bufsz;
+	actual1 = btsk_tx_slots;
+	actual2 = btsk_rx_slots;
+	lck_mtx_unlock(bt_ring_lock);
+	snprintf(text, sizeof(text),
+	    "ready=%d ended=%d session=%u baud_host=%u host_tx_bytes=%llu host_tx_frames=%llu "
+	    "wire_tx_bytes=%llu wire_rx_bytes=%llu rx_frames=%llu local_replies=%llu bad_h4=%llu "
+	    "stale_bytes=%llu session_drops=%llu rx_attach_fail=%llu tx_bad_packets=%llu "
+	    "cmd_tx=%llu acl_tx=%llu sco_tx=%llu event_rx=%llu acl_rx=%llu sco_rx=%llu acl_completed=%llu "
+	    "irq_events=%llu pumps=%llu last_opcode=%#x last_status=%#x "
+	    "spec_requested=%u/%u/%u spec_actual=%llu/%llu/%llu",
+	    __atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE), __atomic_load_n(&bt_ended, __ATOMIC_ACQUIRE), session,
+	    annibale_bt_uart_get_baud(), (unsigned long long)host_tx_bytes, (unsigned long long)host_tx_frames,
+	    (unsigned long long)wire_tx_bytes, (unsigned long long)wire_rx_bytes, (unsigned long long)rx_frames,
+	    (unsigned long long)local_replies, (unsigned long long)bad_h4, (unsigned long long)stale_bytes,
+	    (unsigned long long)session_drops, (unsigned long long)rx_attach_fail,
+	    (unsigned long long)tx_bad_packets, (unsigned long long)cmd_tx, (unsigned long long)acl_tx,
+	    (unsigned long long)sco_tx, (unsigned long long)event_rx, (unsigned long long)acl_rx,
+	    (unsigned long long)sco_rx, (unsigned long long)acl_completed,
+	    (unsigned long long)__atomic_load_n(&bt_stat_irq_events, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&bt_stat_pumps, __ATOMIC_RELAXED), last_opcode, last_status, spec[0],
+	    spec[1], spec[2], (unsigned long long)actual0, (unsigned long long)actual1, (unsigned long long)actual2);
+	return sysctl_handle_string(oidp, text, sizeof(text), req);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, btstat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+    sysctl_btstat, "A", "Annibale Bluetooth transport counters");
+
 static errno_t
 btsk_dom_init(kern_nexus_domain_provider_t domprov __unused)
 {
@@ -297,79 +431,39 @@ static errno_t
 btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_nexus_t nexus,
     nexus_port_t port, kern_channel_t channel, void **ch_ctx)
 {
-	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
-		*ch_ctx = NULL;
-		return ENXIO;
-	}
-	kern_pbufpool_t tx_pp = NULL, rx_pp = NULL;
-	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pp, &rx_pp);
-
-	if (error == 0) {
-		lck_mtx_lock(bt_ring_lock);
-		btsk_active_ch = channel;
-		btsk_rx_pp = rx_pp;
-		lck_mtx_unlock(bt_ring_lock);
-	}
-	*ch_ctx = NULL;
-	BTSK_SAY("bluetoothd opens a channel (port %u): pools %d\n", port, error);
-	return error;
+	return bt_sk_pre_connect(nexus, port, channel, ch_ctx);
 }
 
 static errno_t
 btsk_connected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
 {
-	lck_mtx_lock(bt_ring_lock);
-	btsk_active_ch = channel;
-	btsk_up = 1;
-	lck_mtx_unlock(bt_ring_lock);
-	BTSK_SAY("channel is connected: the H4 stream runs through it\n");
-	return 0;
+	return bt_sk_connected(channel);
 }
 
 static void
 btsk_pre_disconnect(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
 {
-	lck_mtx_lock(bt_ring_lock);
-	if (channel == btsk_active_ch) {
-		btsk_up = 0;
-	}
-	lck_mtx_unlock(bt_ring_lock);
+	bt_sk_pre_disconnect(channel);
 }
 
 static void
 btsk_disconnected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
 {
-	lck_mtx_lock(bt_ring_lock);
-	if (channel == btsk_active_ch) {
-		btsk_up = 0;
-		btsk_rx_pp = NULL;
-		btsk_active_ch = NULL;
-	}
-	lck_mtx_unlock(bt_ring_lock);
-	BTSK_SAY("channel is closed\n");
+	bt_sk_disconnected(channel);
 }
 
 static errno_t
-btsk_ring_init(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused,
+btsk_ring_init(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel,
     kern_channel_ring_t ring, boolean_t is_tx_ring, void **ring_ctx)
 {
-	if (is_tx_ring) {
-		btsk_txring = ring;
-	} else {
-		btsk_rxring = ring;
-	}
 	*ring_ctx = NULL;
-	return 0;
+	return bt_sk_ring_init(channel, ring, is_tx_ring);
 }
 
 static void
 btsk_ring_fini(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring)
 {
-	if (ring == btsk_txring) {
-		btsk_txring = NULL;
-	} else if (ring == btsk_rxring) {
-		btsk_rxring = NULL;
-	}
+	bt_sk_ring_fini(ring);
 }
 
 static errno_t
@@ -391,85 +485,20 @@ static errno_t
 btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring,
     uint32_t flags __unused)
 {
-	kern_channel_slot_t ts, last = NULL;
-	errno_t error = 0;
-
-	for (ts = kern_channel_get_next_slot(ring, NULL, NULL); ts != NULL; ts = kern_channel_get_next_slot(ring, ts, NULL)) {
-		kern_packet_t ph = kern_channel_slot_get_packet(ring, ts);
-		kern_buflet_t buf = ph != 0 ? kern_packet_get_next_buflet(ph, NULL) : NULL;
-
-		if (buf != NULL) {
-			uint8_t *base = kern_buflet_get_data_address(buf);
-			uint32_t len = kern_buflet_get_data_length(buf), off = kern_buflet_get_data_offset(buf);
-
-			if (base != NULL && len != 0) {
-				error = bt_ios_put(base + off, len);
-				if (error) {
-					/* A timed-out UART transfer may already have sent a prefix. */
-					if (error == EIO || error == ETIMEDOUT || error == EINVAL) {
-						last = ts;
-					}
-					break;
-				}
-			}
-		}
-		last = ts;
-	}
-	if (last != NULL) {
-		kern_channel_advance_slot(ring, last);
-	}
-	return error;
+	return bt_sk_sync_tx(ring);
 }
 
 static errno_t
 btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring,
     uint32_t flags __unused)
 {
-	kern_channel_slot_t rs, last = NULL;
-
-	(void)kern_channel_reclaim(ring);
-	if (btsk_rx_pp == NULL) {
-		return 0;
-	}
-	for (rs = kern_channel_get_next_slot(ring, NULL, NULL); rs != NULL; rs = kern_channel_get_next_slot(ring, rs, NULL)) {
-		kern_packet_t ph = 0;
-		kern_buflet_t buf;
-		uint8_t *base;
-		uint32_t n, room;
-
-		if (kern_pbufpool_alloc_nosleep(btsk_rx_pp, 1, &ph) != 0 || ph == 0) {
-			break;
-		}
-		buf = kern_packet_get_next_buflet(ph, NULL);
-		base = buf != NULL ? kern_buflet_get_data_address(buf) : NULL;
-		room = (uint32_t)MIN(btsk_bufsz, 1024ull);
-		lck_mtx_lock(bt_ring_lock);
-		n = base != NULL ? bt_ring_peek(base, room) : 0;
-		if (n == 0 || kern_buflet_set_data_offset(buf, 0) != 0 ||
-		    kern_buflet_set_data_length(buf, (uint16_t)n) != 0 ||
-		    kern_packet_finalize(ph) != 0 || kern_channel_slot_attach_packet(ring, rs, ph) != 0) {
-			lck_mtx_unlock(bt_ring_lock);
-			kern_pbufpool_free(btsk_rx_pp, ph);
-			break;
-		}
-		bt_ring_out += n;
-		lck_mtx_unlock(bt_ring_lock);
-		last = rs;
-	}
-	if (last != NULL) {
-		kern_channel_advance_slot(ring, last);
-	}
-	return 0;
+	return bt_sk_sync_rx(ring);
 }
 
 static void
 btsk_kick(void)
 {
-	kern_channel_ring_t ring = btsk_rxring;
-
-	if (btsk_up && ring != NULL) {
-		kern_channel_notify(ring, 0);
-	}
+	bt_sk_kick();
 }
 
 static bool
@@ -538,6 +567,8 @@ btsk_start(void)
 	if (error == 0) {
 		(void)kern_nexus_controller_read_provider_attr(btsk_ncd, btsk_prov_uuid, nxa);
 		(void)kern_nexus_attr_get(nxa, NEXUS_ATTR_SLOT_BUF_SIZE, &btsk_bufsz);
+		(void)kern_nexus_attr_get(nxa, NEXUS_ATTR_TX_SLOTS, &btsk_tx_slots);
+		(void)kern_nexus_attr_get(nxa, NEXUS_ATTR_RX_SLOTS, &btsk_rx_slots);
 		error = kern_nexus_controller_alloc_provider_instance(btsk_ncd, btsk_prov_uuid, NULL, NULL, &btsk_nx_uuid,
 		    &nx_init);
 	}
@@ -545,8 +576,8 @@ btsk_start(void)
 		kern_nexus_attr_destroy(nxa);
 	}
 	uuid_unparse_upper(btsk_nx_uuid, text);
-	bt_say("btsk: the Bluetooth UART's nexus: %s (error %d), buffers of %llu bytes\n", error == 0 ? text : "NONE", error,
-	    btsk_bufsz);
+	bt_say("btsk: the Bluetooth UART's nexus: %s (error %d), %llu-byte slots, %llu TX and %llu RX\n",
+	    error == 0 ? text : "NONE", error, btsk_bufsz, btsk_tx_slots, btsk_rx_slots);
 }
 
 /* ---- Kernel control socket (com.apple.uart.sk.bluetooth) ----------------------------------- */
@@ -571,17 +602,22 @@ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unit
 		bt_say("bt: control socket unit %u unavailable after %d ms\n", sac->sc_unit, waited);
 		return ENXIO;
 	}
+	if (__atomic_exchange_n(&bt_kctl_up, 1, __ATOMIC_ACQ_REL)) {
+		bt_say("bt: control socket unit %u refused: another unit owns the stream\n", sac->sc_unit);
+		return EBUSY;
+	}
 	bt_kctl_unit = sac->sc_unit;
-	bt_kctl_up = 1;
 	bt_say("bt: connected to com.apple.uart.sk.bluetooth (unit %u, waited %d ms, ready %d)\n",
 	    sac->sc_unit, waited, ready);
 	return 0;
 }
 
 static errno_t
-bt_kctl_disconnect(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinfo __unused)
+bt_kctl_disconnect(kern_ctl_ref ref __unused, u_int32_t unit, void *unitinfo __unused)
 {
-	bt_kctl_up = 0;
+	if (unit == bt_kctl_unit) {
+		__atomic_store_n(&bt_kctl_up, 0, __ATOMIC_RELEASE);
+	}
 	bt_say("bt: disconnected from com.apple.uart.sk.bluetooth\n");
 	return 0;
 }
@@ -613,34 +649,17 @@ bt_kctl_send(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinfo 
 }
 
 static errno_t
-bt_kctl_setopt(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinfo __unused, int opt, void *data __unused,
+bt_kctl_setopt(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinfo __unused, int opt, void *data,
     size_t len)
 {
-	static uint32_t said;
-
-	if (said++ < 16) {
-		bt_say("bt: bluetoothd sets socket option %#x (%zu bytes): taken\n", opt, len);
-	}
-	return 0;
+	return bt_kctl_setopt_impl(opt, data, len);
 }
 
 static errno_t
 bt_kctl_getopt(kern_ctl_ref ref __unused, u_int32_t unit __unused, void *unitinfo __unused, int opt, void *data,
     size_t *len)
 {
-	static uint32_t said;
-
-	if (data != NULL && len != NULL) {
-		bzero(data, *len);
-		if ((opt & 0xffff) == 0x5412 && *len >= 16) {
-			(void)btsk_uuid(data);
-		}
-	}
-	if (said++ < 16) {
-		bt_say("bt: bluetoothd asks socket option %#x (%zu bytes)%s\n", opt, len ? *len : 0,
-		    (opt & 0xffff) == 0x5412 ? ": the nexus UUID" : ": zeros");
-	}
-	return 0;
+	return bt_kctl_getopt_impl(opt, data, len);
 }
 
 static void
@@ -679,11 +698,37 @@ bt_ios_put(const uint8_t *p, uint32_t n)
 	if (said++ < 120) {
 		annibale_bt_hex("iOS sends (channel)", p, n < 16 ? n : 16);
 	}
+	bt_stat_host_tx_bytes += n;
+	if (n >= 4 && p[0] == 1 && n == 4u + p[3]) {
+		bt_stat_host_tx_frames++;
+		bt_stat_cmd_tx++;
+	} else if (n >= 5 && p[0] == 2 && n == 5u + (p[3] | (uint32_t)p[4] << 8)) {
+		bt_stat_host_tx_frames++;
+		bt_stat_acl_tx++;
+	} else if (n >= 4 && p[0] == 3 && n == 4u + p[3]) {
+		bt_stat_host_tx_frames++;
+		bt_stat_sco_tx++;
+	}
 	int handled = bt_answer_vendor(p, n);
 	if (handled != 0) {
+		if (handled > 0) {
+			bt_stat_local_replies++;
+			btsk_kick();
+		}
 		return handled < 0 ? -handled : 0;
 	}
-	return bt_uart_send_locked(p, n);
+	errno_t error = bt_uart_send_locked(p, n);
+	if (error == 0) {
+		bool ready;
+
+		lck_mtx_lock(bt_ring_lock);
+		ready = bt_ring_used() != 0;
+		lck_mtx_unlock(bt_ring_lock);
+		if (ready) {
+			btsk_kick();
+		}
+	}
+	return error;
 }
 
 static uint32_t
@@ -883,14 +928,9 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 void
 annibale_bt_uart_isr(void *ctx __unused, uint32_t intid)
 {
-	/* 1. 屏蔽 GIC 电平中断，防止工作线程运行期间产生中断风暴 */
 	extern void gic_v3_spi_mask(uint32_t intid);
 	gic_v3_spi_mask(intid);
-
-	/* 2. 清除 GENI 硬件中断状态位 */
-	annibale_bt_uart_irq_clear();
-
-	/* 3. 中断安全地唤醒工作线程，严禁获取睡眠互斥锁 */
+	__atomic_add_fetch(&bt_stat_irq_events, 1, __ATOMIC_RELAXED);
 	os_atomic_inc(&bt_irq_event, relaxed);
 	thread_wakeup((event_t)&bt_irq_event);
 }
@@ -899,32 +939,35 @@ __dead2
 static void
 bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 {
-	extern void gic_v3_spi_unmask(uint32_t intid);
 	for (;;) {
-		bool woke = false;
+		uint32_t seen = __atomic_load_n(&bt_irq_event, __ATOMIC_ACQUIRE);
+		bool woke = false, notify_skywalk = false;
 
-		/* 等待中断唤醒或 20 ms 保底超时轮询 */
-		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
-		thread_block(THREAD_CONTINUE_NULL);
-
+		__atomic_add_fetch(&bt_stat_pumps, 1, __ATOMIC_RELAXED);
 		lck_mtx_lock(bt_ring_lock);
 		bt_ring_fill();
 		if (bt_ring_used() != 0 && (btsk_up || bt_kctl_up)) {
-			lck_mtx_unlock(bt_ring_lock);
-			btsk_kick();
-			lck_mtx_lock(bt_ring_lock);
+			notify_skywalk = btsk_up;
 		}
 		if (bt_ring_used() != 0) {
 			woke = true;
 			wakeup(&bt_ring_in);
 		}
 		lck_mtx_unlock(bt_ring_lock);
+		if (notify_skywalk) {
+			btsk_kick();
+		}
 		if (woke) {
 			selwakeup(&bt_sel);
 		}
 
-		/* 处理完毕后重新使能 GIC 电平中断 */
-		gic_v3_spi_unmask(32u + 0x1cdu);
+		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
+		annibale_bt_uart_unmask_irq();
+		if (__atomic_load_n(&bt_irq_event, __ATOMIC_ACQUIRE) != seen) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 }
 
@@ -1125,6 +1168,7 @@ annibale_bt_ios_serve(const uint8_t addr[6])
 	}
 	extern void AnnibaleBTSetPowerState(bool on);
 	AnnibaleBTSetPowerState(true);
+	AnnibaleBTSetTransportSpeed(annibale_bt_uart_get_baud());
 	lck_mtx_lock(bt_ring_lock);
 	bt_ring_fill();
 	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
