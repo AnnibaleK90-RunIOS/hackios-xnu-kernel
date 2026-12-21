@@ -40,6 +40,8 @@ int annibale_bb_pending(void);
 void annibale_bb_modem_reset(void);
 void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
+int annibale_bb_dsds_status(char *text, unsigned size);
+int annibale_bb_uim_status(char *text, unsigned size);
 bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
 bool annibale_ipa_data_ready(void);
 }
@@ -84,7 +86,7 @@ struct bb_channel {
 };
 struct bb_tx {
 	uint32_t slot, node, port, len, tries;
-	uint8_t cid, service;
+	uint8_t cid, service, subscription;
 	uint64_t generation;
 	uint8_t *data;
 };
@@ -106,6 +108,7 @@ static struct annibale_qrtr_port *bb_mux_port[BBQ_MUX_SERVICES]; /* shared ports
 static uint8_t bb_out[BB_FRAME_MAX];                           /* answers built under bb_lock */
 static uint32_t bb_bsp_answers, bb_bsp_last, bb_private_unsupported;
 static uint32_t bb_mux_kept;                                    /* NAS Register Indications rewritten, for the log */
+static uint64_t bb_reg_types[32][2];                            /* NAS 0x0003 TLV type bits by client cid */
 static uint32_t bb_private_seen[64], bb_private_count, bb_trace_lines, bb_images, bb_registers_seen;
 
 /* appender-state-begin */
@@ -320,7 +323,8 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 	}
 	memcpy(copy, sdu, r.len);
 	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = {
-		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, bb_qmux.client[r.slot].generation, copy,
+		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, r.subscription,
+		bb_qmux.client[r.slot].generation, copy,
 	};
 }
 
@@ -341,12 +345,13 @@ bb_tlv(uint8_t *out, uint8_t type, const uint8_t *value, uint32_t len)
 	return 3u + len;
 }
 
-/* The client that registered for the activation indication, and slot one's ICCID and IMSI as the card gave them (bb_lock held). */
+/* The client that registered for the activation indication, and each slot's ICCID and IMSI as the cards gave them (bb_lock held). */
 static struct {
 	bool extended;                          /* bb_sim_activation=1: the 23G90 additions (annibale_bb_activation.h) */
-	bool registered, iccid_known, imsi_known;
+	bool registered;
+	bool iccid_known[2], imsi_known[2];
 	uint8_t channel, cid;
-	uint8_t iccid[BBA_ICCID_BYTES], imsi[BBA_IMSI_BYTES];
+	uint8_t iccid[2][BBA_ICCID_BYTES], imsi[2][BBA_IMSI_BYTES];
 	uint32_t sent;
 } bb_act;
 
@@ -354,7 +359,8 @@ static struct {
 static struct {
 	uint8_t used, qmux, cid;
 	uint16_t txn, file;
-} bb_sim_reads[8];
+	uint8_t slot;
+} bb_sim_reads[16];
 static uint32_t bb_sim_next;
 
 static void
@@ -366,28 +372,35 @@ bb_activation_indicate(void)
 	if (!bb_act.registered) {
 		return;
 	}
-	st = bba_activation(status, sizeof(status), bb_act.extended, bb_act.iccid_known ? bb_act.iccid : BBQ_NULL,
-	    bb_act.imsi_known ? bb_act.imsi : BBQ_NULL);
+	st = bba_activation(status, sizeof(status), bb_act.extended, bb_act.iccid_known[0] ? bb_act.iccid[0] : BBQ_NULL,
+	    bb_act.imsi_known[0] ? bb_act.imsi[0] : BBQ_NULL, bb_act.iccid_known[1] ? bb_act.iccid[1] : BBQ_NULL,
+	    bb_act.imsi_known[1] ? bb_act.imsi[1] : BBQ_NULL);
 	n = bbq_service_message(BBQ_INDICATION, 0, BBA_ACTIVATION_REGISTER, BBA_SVC_BSP, bb_act.cid, 0, status, st, bb_out,
 	    sizeof(bb_out));
 	if (st != 0 && n != 0) {
 		bb_push(bb_act.channel, bb_out, n);
 		if (bb_act.sent++ < 8u) {
-			IOLog("annibale-bb: activation indication sent: activated%s, slot one ICCID %s, IMSI %s\n",
-			    bb_act.extended ? " with the 23G90 additions" : "", bb_act.iccid_known ? "included" : "not read yet",
-			    bb_act.imsi_known ? "included" : "not read yet");
+			IOLog("annibale-bb: activation indication sent: activated%s, slot one ICCID %s IMSI %s, slot two ICCID %s IMSI %s\n",
+			    bb_act.extended ? " with the 23G90 additions" : "", bb_act.iccid_known[0] ? "included" : "not read yet",
+			    bb_act.imsi_known[0] ? "included" : "not read yet", bb_act.iccid_known[1] ? "included" : "not read yet",
+			    bb_act.imsi_known[1] ? "included" : "not read yet");
 		}
 	}
 }
 
-/* A request the bridge forwards: an EF_ICCID or EF_IMSI read is remembered. */
+/* A request the bridge forwards: an EF_ICCID or EF_IMSI read is remembered with its slot (session 0 -> slot one, 2 -> slot two). */
 static void
 bb_sim_request(uint32_t qmux, const struct bbq_result &r, const uint8_t *sdu)
 {
 	uint32_t file = bb_act.extended && r.service == BBA_SVC_UIM ? bba_uim_read_file(sdu, r.len) : 0;
+	uint32_t session = file == BBA_EF_ICCID || file == BBA_EF_IMSI ? bba_uim_read_session(sdu, r.len) : 0xffu;
+	/* Session Type: 0,1,4,6 -> slot one, 2,3,5,7 -> slot two (breezeczz/unixnu-xigua cbd_uim_read_slot). */
+	uint8_t slot = session <= 7u ? (uint8_t)((session == 0u || session == 1u || session == 4u || session == 6u) ? 0u : 1u)
+	    : 0xffu;
 
-	if (file == BBA_EF_ICCID || file == BBA_EF_IMSI) {
-		bb_sim_reads[bb_sim_next++ % 8u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, (uint16_t)bbq_rd16(sdu + 1), (uint16_t)file };
+	if (slot != 0xffu) {
+		bb_sim_reads[bb_sim_next++ % 16u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, (uint16_t)bbq_rd16(sdu + 1),
+			(uint16_t)file, slot };
 	}
 }
 
@@ -410,8 +423,9 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 		if (iccid ? !bba_iccid_from_ef(ef, len, value) : !bba_imsi_from_ef(ef, len, value)) {
 			return;
 		}
-		uint8_t *have = iccid ? bb_act.iccid : bb_act.imsi;
-		bool *known = iccid ? &bb_act.iccid_known : &bb_act.imsi_known;
+		uint8_t slot = q.slot < 2u ? q.slot : 0u;
+		uint8_t *have = iccid ? bb_act.iccid[slot] : bb_act.imsi[slot];
+		bool *known = iccid ? &bb_act.iccid_known[slot] : &bb_act.imsi_known[slot];
 		uint32_t size = iccid ? BBA_ICCID_BYTES : BBA_IMSI_BYTES;
 		if (*known && memcmp(value, have, size) == 0) {
 			return;
@@ -491,41 +505,6 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 
 #include "AnnibaleBasebandPolicy.inc"
 
-/* Apple's other private messages: each (service, message) is logged once and answered unsupported. */
-static void
-bb_private(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
-{
-	uint32_t key = (uint32_t)r.service << 16 | r.message, n;
-	bool seen = false;
-
-	if (bb_bsp(channel, r, sdu)) {
-		return;
-	}
-	/* Apple private AUDIO (0xe1) NotifyIpVersion (0x0038): AVCRTPStackController treats non-zero as RTPManager::stackError. */
-	if (r.service == 0xe1u && r.message == 0x0038u) {
-		n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), r.message, r.service, r.cid, 0u, NULL, 0, bb_out, sizeof(bb_out));
-		if (n != 0) {
-			bb_push(channel, bb_out, n);
-		}
-		return;
-	}
-	bb_private_unsupported++;
-	for (uint32_t i = 0; i < bb_private_count && !seen; i++) {
-		seen = bb_private_seen[i] == key;
-	}
-	if (!seen) {
-		if (bb_private_count < 64u) {
-			bb_private_seen[bb_private_count++] = key;
-		}
-		IOLog("annibale-bb: private service 0x%x message 0x%x (%u bytes) answered not supported\n", r.service, r.message, r.len);
-	}
-	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), r.message, r.service, r.cid, BBQ_ERR_NOT_SUPPORTED, NULL, 0,
-	    bb_out, sizeof(bb_out));
-	if (n != 0) {
-		bb_push(channel, bb_out, n);
-	}
-}
-
 static void
 bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 {
@@ -536,6 +515,10 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 
 	if (len >= BBQ_HDR) {
 		bb_trace("host", qmux + 1u, data[4], data[5], data + BBQ_HDR, len - BBQ_HDR);
+	}
+	if (len >= BBQ_HDR + BBQ_SDU_HDR && data[4] == BBQ_SERVICE_UIM && data[3] == 0) {
+		bb_uim_msg_counts[bbq_rd16(data + BBQ_HDR + 3) & 0xffu]++;
+		bb_uim_note_read(data + BBQ_HDR, len - BBQ_HDR);
 	}
 	switch (r.action) {
 	case BBQ_REPLY:
@@ -628,12 +611,41 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	unsigned slot = (unsigned)((uintptr_t)context - 1u);
 	const uint8_t *sdu = static_cast<const uint8_t *>(data);
 	struct bbq_result r;
+	bool uim_ident_changed = false;
 
 	if (length > BB_FRAME_MAX - BBQ_HDR || bb_lock == NULL) {
 		return;
 	}
 	IOLockLock(bb_lock);
 	r = bbq_modem(&bb_qmux, slot, node, port, sdu, (uint32_t)length, bb_out, sizeof(bb_out));
+	if (r.action == BBQ_REPLY && r.service == BBQ_SERVICE_UIM && length >= BBQ_SDU_HDR) {
+		uint16_t uim_msg = bbq_rd16(sdu + 3);
+
+		if (sdu[0] == BBQ_INDICATION) {
+			bb_uim_ind_counts[uim_msg & 0xffu]++;
+			if (uim_msg == 0x0032u) {
+				uint32_t l14 = 0;
+				const uint8_t *v14 = bbq_tlv(sdu + BBQ_SDU_HDR, (uint32_t)length - BBQ_SDU_HDR, 0x14u, &l14);
+
+				if (v14 != BBQ_NULL) {
+					bb_uim_last32_tlv14_len = l14 < sizeof(bb_uim_last32_tlv14) ? (uint8_t)l14
+					                                                       : (uint8_t)sizeof(bb_uim_last32_tlv14);
+					memcpy(bb_uim_last32_tlv14, v14, bb_uim_last32_tlv14_len);
+				} else {
+					bb_uim_last32_tlv14_len = 0;
+				}
+				uim_ident_changed = bb_uim_card_status_identities(sdu, (uint32_t)length, 0x14u);
+				if (uim_ident_changed) {
+					bb_uim_ind_ident_updates++;
+				}
+			}
+		} else if (sdu[0] == BBQ_RESPONSE) {
+			bb_uim_parse_card_status(sdu, (uint32_t)length);
+			if (uim_msg == 0x002fu) {
+				uim_ident_changed = bb_uim_card_status_identities(sdu, (uint32_t)length, 0x17u);
+			}
+		}
+	}
 	if (r.action == BBQ_REPLY && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(sdu + 1))) {
 		r.action = BBQ_DROP;
 	}
@@ -648,6 +660,9 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		bb_trace("modem", r.channel + 1u, r.service, r.cid, sdu, (uint32_t)length);
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
 		bb_sim_answer(r, sdu, (uint32_t)length);
+		if (uim_ident_changed) {
+			bb_activation_indicate();
+		}
 	}
 	IOLockUnlock(bb_lock);
 	if (r.wds_event != 0) {
@@ -669,6 +684,55 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		return;
 	}
 	IOLockLock(bb_lock);
+	if (m < BBQ_MUX_SERVICES && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE && bbq_rd16(sdu + 3) == 0x45u) {
+		int err = (int)bbq_qmi_error(sdu, (uint32_t)length);
+		if (err == 0) {
+			bb_dsds[m].bind_ok++;
+		} else {
+			bb_dsds[m].bind_fail++;
+			bb_dsds[m].bind_err = err;
+		}
+	}
+	if (m < BBQ_MUX_SERVICES && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE && bbq_rd16(sdu + 3) == 0x24u) {
+		struct bb_dsds_diag *d = &bb_dsds[m];
+		uint32_t plen = 0;
+		const uint8_t *p = bbq_tlv(sdu + BBQ_SDU_HDR, (uint32_t)length - BBQ_SDU_HDR, 0x12, &plen);
+
+		d->serving_rsp++;
+		if (p != NULL && plen >= 4u) {
+			uint32_t tlen = (uint32_t)length - BBQ_SDU_HDR;
+			uint32_t take = tlen < sizeof(d->raw) ? tlen : (uint32_t)sizeof(d->raw);
+
+			d->mcc = (int)bbq_rd16(p);
+			d->mnc = (int)bbq_rd16(p + 2);
+			memcpy(d->raw, sdu + BBQ_SDU_HDR, take);
+			d->raw_len = (uint8_t)take;
+		}
+	}
+	if (m < BBQ_MUX_SERVICES && length >= BBQ_SDU_HDR && sdu[0] == BBQ_INDICATION && bbq_rd16(sdu + 3) == 0x51u) {
+		struct bb_dsds_diag *d = &bb_dsds[m];
+		uint32_t tlen = bbq_rd16(sdu + 5);
+		uint32_t avail = (uint32_t)(length - BBQ_SDU_HDR);
+		uint32_t take = tlen < avail ? tlen : avail;
+		if (take > sizeof(d->sig_raw)) {
+			take = (uint32_t)sizeof(d->sig_raw);
+		}
+		d->sig_ind++;
+		memcpy(d->sig_raw, sdu + BBQ_SDU_HDR, take);
+		d->sig_len = (uint8_t)take;
+	}
+	if (m < BBQ_MUX_SERVICES && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE && bbq_rd16(sdu + 3) == 0x4fu) {
+		struct bb_dsds_diag *d = &bb_dsds[m];
+		uint32_t tlen = bbq_rd16(sdu + 5);
+		uint32_t avail = (uint32_t)(length - BBQ_SDU_HDR);
+		uint32_t take = tlen < avail ? tlen : avail;
+		if (take > sizeof(d->sig4f_raw)) {
+			take = (uint32_t)sizeof(d->sig4f_raw);
+		}
+		d->sig4f_cnt++;
+		memcpy(d->sig4f_raw, sdu + BBQ_SDU_HDR, take);
+		d->sig4f_len = (uint8_t)take;
+	}
 	for (unsigned next = 0, copies = 0;; copies++) {
 		struct bbq_result r = bbq_mux_modem(&bb_qmux, m, node, port, sdu, (uint32_t)length, &next, bb_out, sizeof(bb_out));
 		if (r.action != BBQ_REPLY) {
@@ -681,6 +745,51 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
 			if (r.service == 0x03u) {
 				bb_nas_serving(r.slot, sdu, (uint32_t)length);
+			}
+		}
+		if (m < BBQ_MUX_SERVICES && length >= BBQ_SDU_HDR && sdu[0] == BBQ_INDICATION &&
+		    r.service == 0x03u && bbq_rd16(sdu + 3) == 0x51u) {
+			bb_dsds[m].sig_copies++;
+			bb_dsds[m].sig_cid_mask |= (1u << ((unsigned)r.cid & 31u));
+		}
+		if (m < BBQ_MUX_SERVICES && length >= BBQ_SDU_HDR && r.service == 0x03u) {
+			uint32_t tlen = bbq_rd16(sdu + 5);
+			uint32_t avail = (uint32_t)(length - BBQ_SDU_HDR);
+			uint16_t msg = bbq_rd16(sdu + 3);
+			const uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+			uint32_t vlen = 0;
+			const uint8_t *v;
+
+			if (sdu[0] == BBQ_INDICATION && msg == 0x4eu && tlen <= avail) {
+				struct bb_dsds_diag *d = &bb_dsds[m];
+				if ((v = bbq_tlv(tlvs, tlen, 0x4cu, &vlen)) != NULL && vlen >= 1u) {
+					d->sys_ind_nr = v[0];
+					d->sys_ind_mask |= 1u;
+				}
+				if ((v = bbq_tlv(tlvs, tlen, 0x50u, &vlen)) != NULL && vlen >= 1u) {
+					d->sys_ind_endc = v[0];
+					d->sys_ind_mask |= 2u;
+				}
+				if ((v = bbq_tlv(tlvs, tlen, 0x51u, &vlen)) != NULL && vlen >= 1u) {
+					d->sys_ind_dcnr = v[0];
+					d->sys_ind_mask |= 4u;
+				}
+				d->sys_ind_cnt++;
+			} else if (sdu[0] == BBQ_RESPONSE && msg == 0x4du && tlen <= avail) {
+				struct bb_dsds_diag *d = &bb_dsds[m];
+				if ((v = bbq_tlv(tlvs, tlen, 0x4au, &vlen)) != NULL && vlen >= 1u) {
+					d->sys_rsp_nr = v[0];
+					d->sys_rsp_mask |= 1u;
+				}
+				if ((v = bbq_tlv(tlvs, tlen, 0x4eu, &vlen)) != NULL && vlen >= 1u) {
+					d->sys_rsp_endc = v[0];
+					d->sys_rsp_mask |= 2u;
+				}
+				if ((v = bbq_tlv(tlvs, tlen, 0x4fu, &vlen)) != NULL && vlen >= 1u) {
+					d->sys_rsp_dcnr = v[0];
+					d->sys_rsp_mask |= 4u;
+				}
+				d->sys_rsp_cnt++;
 			}
 		}
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
@@ -776,7 +885,7 @@ annibale_bb_poll(void)
 		}
 		tx = bb_txq[bb_tx_head];
 		live = bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation);
-		mux = bbq_mux_index(tx.service);
+		mux = bbq_mux_index_sub(tx.service, tx.subscription);
 		port = !live ? NULL : mux >= 0 ? bb_mux_port[mux] : bb_port[tx.slot];
 		IOLockUnlock(bb_lock);
 		if (live && port == NULL) {
@@ -849,11 +958,27 @@ annibale_bb_poll(void)
 			/* The bridge's transaction goes out in place of the client's, which is put back after the send. */
 			txn = bbq_rd16(tx.data + 1);
 			IOLockLock(bb_lock);
-			mux_txn = bbq_mux_track(&bb_qmux, tx.slot, tx.generation, txn);
+			if (bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation) &&
+			    mux != bbq_mux_index_sub(bb_qmux.client[tx.slot].service, bb_qmux.client[tx.slot].subscription)) {
+				bb_dsds[mux].route_mismatch++;
+			}
+			mux_txn = bbq_mux_track_mux(&bb_qmux, tx.slot, tx.generation, txn, (unsigned)mux);
 			IOLockUnlock(bb_lock);
 			live = mux_txn != 0;
 			if (live) {
 				bbq_wr16(tx.data + 1, mux_txn);
+				if (tx.service == 0x03u && tx.len >= BBQ_SDU_HDR + 3u && bbq_rd16(tx.data + 3) == 0x0003u &&
+				    tx.cid < 32u) {
+					uint32_t end = BBQ_SDU_HDR + bbq_rd16(tx.data + 5), off = BBQ_SDU_HDR;
+					while (off + 3u <= end && end <= tx.len &&
+					    off + 3u + bbq_rd16(tx.data + off + 1) <= end) {
+						uint32_t t = tx.data[off];
+						if (t < 128u) {
+							bb_reg_types[tx.cid][t >> 6] |= (1ULL << (t & 63u));
+						}
+						off += 3u + bbq_rd16(tx.data + off + 1);
+					}
+				}
 				uint32_t kept = bbq_mux_keep_indications(tx.service, tx.data, tx.len);
 				if (kept != 0 && bb_mux_kept++ < 16u) {
 					IOLog("annibale-bb: NAS Register Indications from cid %u: %u kept on for the shared port\n", tx.cid, kept);
@@ -887,6 +1012,9 @@ annibale_bb_poll(void)
 		IOFreeData(tx.data, tx.len);
 	}
 	bb_usage_poll();
+	bb_dualsim_poll();
+	bb_dsd_early_poll();
+	bb_wds_attach_poll();
 	IOLockLock(bb_lock);
 	if ((++bb_polls & 7u) == 0) {
 		bb_check_servers();
@@ -912,8 +1040,25 @@ annibale_bb_modem_reset(void)
 	memset(bb_pending, 0, sizeof(bb_pending));
 	memset(&bb_serving, 0, sizeof(bb_serving));
 	bb_appender.pdp_blocked_mask = 0;
-	bb_usage.want = false;
-	bb_usage.close = true;
+	for (unsigned s = 0; s < BBQ_MUX_SERVICES; s++) {
+		bb_usage[s].want = false;
+		bb_usage[s].close = true;
+		bb_usage[s].sent = false;
+		bb_usage[s].bound = false;
+	}
+	bb_dualsim.done = false;
+	bb_dualsim.in_flight = false;
+	bb_dualsim.attempts = 0;
+	bb_dualsim.err = 0;
+	bb_dualsim.txn = 0;
+	bb_dualsim.due = 0;
+	bb_dsd_early.done = false;
+	bb_dsd_early.in_flight = false;
+	bb_dsd_early.attempts = 0;
+	bb_dsd_early.err = 0;
+	bb_dsd_early.txn = 0;
+	bb_dsd_early.due = 0;
+	memset(&bb_wds_attach, 0, sizeof(bb_wds_attach));
 	bb_mpss_stops++;
 	bb_recent_dump();
 	n = bbq_restart(&bb_qmux, bb_out, sizeof(bb_out));
@@ -955,11 +1100,12 @@ annibale_bb_report(void)
 		const struct bbq_mux *x = &bb_qmux.mux[m];
 		clients = 0;
 		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-			clients += bb_qmux.client[i].state == BBQ_OPEN && bb_qmux.client[i].service == bbq_mux_service(m);
+			clients += bb_qmux.client[i].state == BBQ_OPEN &&
+			    bbq_mux_index_sub(bb_qmux.client[i].service, bb_qmux.client[i].subscription) == (int)m;
 		}
-		IOLog("annibale-bb: shared port svc 0x%x %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "
-		    "given up %u\n", bbq_mux_service(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting, x->answered,
-		    x->indications, x->dropped, x->evicted);
+		IOLog("annibale-bb: shared port svc 0x%x sub %u %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "
+		    "given up %u\n", bbq_mux_service(m), bbq_mux_subscription(m), bb_mux_port[m] != NULL ? "open" : "closed", clients,
+		    x->waiting, x->answered, x->indications, x->dropped, x->evicted);
 	}
 	IOLockUnlock(bb_lock);
 }
@@ -1193,4 +1339,211 @@ annibale_bb_sahara_status(char *text, unsigned size)
 	    bb_mpss_stops, bb_dms_mode, bb_dms_sets);
 	IOLockUnlock(bb_lock);
 	return n;
+}
+
+static void
+bb_format_tlv_types(char *out, size_t n, const uint64_t m[2])
+{
+	int pos = 0;
+
+	if (n == 0) {
+		return;
+	}
+	out[0] = 0;
+	for (unsigned t = 0; t < 128u && pos + 4 < (int)n; t++) {
+		if (m[t >> 6] & (1ULL << (t & 63u))) {
+			pos += snprintf(out + pos, n - (size_t)pos, "%s%02x", pos ? "," : "", t);
+		}
+	}
+}
+
+int
+annibale_bb_dsds_status(char *text, unsigned size)
+{
+	int up = 0;
+
+	if (!bb_published) {
+		return -1;
+	}
+	IOLockLock(bb_lock);
+	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
+		const struct bb_dsds_diag *d = &bb_dsds[m];
+		int left = (int)size - up;
+		char hex[sizeof(d->raw) * 2 + 1];
+		char sighex[sizeof(d->sig_raw) * 2 + 1];
+		char r4fhex[sizeof(d->sig4f_raw) * 2 + 1];
+		static const char hx[] = "0123456789abcdef";
+		uint32_t rl = d->raw_len < sizeof(d->raw) ? d->raw_len : (uint32_t)sizeof(d->raw);
+		uint32_t sl = d->sig_len < sizeof(d->sig_raw) ? d->sig_len : (uint32_t)sizeof(d->sig_raw);
+		uint32_t fl = d->sig4f_len < sizeof(d->sig4f_raw) ? d->sig4f_len : (uint32_t)sizeof(d->sig4f_raw);
+
+		for (uint32_t i = 0; i < rl; i++) {
+			hex[2 * i] = hx[d->raw[i] >> 4];
+			hex[2 * i + 1] = hx[d->raw[i] & 15];
+		}
+		hex[2 * rl] = 0;
+		for (uint32_t i = 0; i < sl; i++) {
+			sighex[2 * i] = hx[d->sig_raw[i] >> 4];
+			sighex[2 * i + 1] = hx[d->sig_raw[i] & 15];
+		}
+		sighex[2 * sl] = 0;
+		for (uint32_t i = 0; i < fl; i++) {
+			r4fhex[2 * i] = hx[d->sig4f_raw[i] >> 4];
+			r4fhex[2 * i + 1] = hx[d->sig4f_raw[i] & 15];
+		}
+		r4fhex[2 * fl] = 0;
+		if (left > 0) {
+			int k = snprintf(text + up, (size_t)left,
+			    "%ssub%u seen=%u fwd=%u loc=%u ok=%u fail=%u err=%d mis=%u bound=%u wait=%u cid=%u "
+			    "reg=%d cs=%d ps=%d rat=%d mcc=%d mnc=%d chg=%u ind=%u rsp=%u name=%s raw=%s sig=%u/%s r4f=%u/%s sc=%u sm=%08x "
+			    "si=%u:%02x%02x%02x/%x sr=%u:%02x%02x%02x/%x",
+			    m ? " | " : "", m, d->bind_seen, d->bind_forwarded, d->bind_local, d->bind_ok, d->bind_fail,
+			    d->bind_err, d->route_mismatch, bb_qmux.mux[m].bound, bb_qmux.mux[m].waiting, d->first_cid,
+			    d->serving_known ? d->reg : -1, d->serving_known ? d->cs : -1, d->serving_known ? d->ps : -1,
+			    d->serving_known ? d->rat : -1, d->serving_known ? d->mcc : -1, d->serving_known ? d->mnc : -1,
+			    d->serving_changes, d->serving_ind, d->serving_rsp, d->plmn, hex, d->sig_ind, sighex,
+			    d->sig4f_cnt, r4fhex, d->sig_copies, d->sig_cid_mask,
+			    d->sys_ind_cnt, d->sys_ind_nr, d->sys_ind_endc, d->sys_ind_dcnr, d->sys_ind_mask,
+			    d->sys_rsp_cnt, d->sys_rsp_nr, d->sys_rsp_endc, d->sys_rsp_dcnr, d->sys_rsp_mask);
+			up += k;
+		}
+	}
+	{
+		int left = (int)size - up;
+
+		if (left > 0) {
+			up += snprintf(text + up, (size_t)left,
+			    " uim seen=%u maps=%u rej=%u sess=%u slot=%u msg20=%u msg23=%u msg2f=%u msg38=%u msg46=%u msg6e=%u"
+			    " dual_done=%u dual_try=%u dual_err=%u dual_inflight=%u act1=%u/%u act2=%u/%u"
+			    " dds_early=%u/%u/%u/%u/%u",
+			    bb_qmux.uim_map_seen, bb_qmux.uim_maps, bb_qmux.uim_map_rejects, bb_qmux.uim_map_session,
+			    bb_qmux.uim_map_slot, bb_uim_msg_counts[0x20], bb_uim_msg_counts[0x23], bb_uim_msg_counts[0x2f],
+			    bb_uim_msg_counts[0x38], bb_uim_msg_counts[0x46], bb_uim_msg_counts[0x6e],
+			    bb_dualsim.done, bb_dualsim.attempts, bb_dualsim.err, bb_dualsim.in_flight,
+			    bb_act.iccid_known[0], bb_act.imsi_known[0], bb_act.iccid_known[1], bb_act.imsi_known[1],
+			    bb_dsd_early_arg, bb_dsd_early.done, bb_dsd_early.attempts, bb_dsd_early.err, bb_dsd_early.in_flight);
+		}
+	}
+	{
+		int left = (int)size - up;
+		if (left > 0) {
+			up += snprintf(text + up, (size_t)left,
+			    " wds_attach=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
+			    bb_wds_attach_arg, bb_wds_attach.started, bb_wds_attach.bind_done,
+			    bb_wds_attach.bind_attempts, bb_wds_attach.bind_err, bb_wds_attach.set_done,
+			    bb_wds_attach.set_attempts, bb_wds_attach.set_err, bb_wds_attach.seen_0c6,
+			    bb_wds_attach.bind_in_flight, bb_wds_attach.set_in_flight, bb_wds_attach_seen_0c6);
+		}
+	}
+	{
+		int left = (int)size - up;
+		char r7[80], r8[80];
+
+		bb_format_tlv_types(r7, sizeof(r7), bb_reg_types[7]);
+		bb_format_tlv_types(r8, sizeof(r8), bb_reg_types[8]);
+		if (left > 0) {
+			up += snprintf(text + up, (size_t)left, " reg7[%s] reg8[%s]", r7, r8);
+		}
+	}
+	IOLockUnlock(bb_lock);
+	return up;
+}
+
+static void
+bb_act_imsi_operator(const uint8_t imsi[BBA_IMSI_BYTES], int *mcc, int *mnc)
+{
+	*mcc = *mnc = -1;
+	if (imsi[0] == 0xff || imsi[1] == 0xff || imsi[2] == 0xff) {
+		return;
+	}
+	*mcc = (int)((imsi[0] >> 4) * 100 + (imsi[0] & 15) * 10 + (imsi[1] >> 4));
+	if ((imsi[2] & 15) != 0x0f) {
+		*mnc = (int)((imsi[1] & 15) * 100 + (imsi[2] >> 4) * 10 + (imsi[2] & 15));
+	} else {
+		*mnc = (int)((imsi[1] & 15) * 10 + (imsi[2] >> 4));
+	}
+}
+
+static uint32_t
+bb_act_iccid_prefix(const uint8_t iccid[BBA_ICCID_BYTES])
+{
+	return (uint32_t)(iccid[0] >> 4) * 100000u + (uint32_t)(iccid[0] & 15) * 10000u +
+	    (uint32_t)(iccid[1] >> 4) * 1000u + (uint32_t)(iccid[1] & 15) * 100u +
+	    (uint32_t)(iccid[2] >> 4) * 10u + (uint32_t)(iccid[2] & 15);
+}
+
+int
+annibale_bb_uim_status(char *text, unsigned size)
+{
+	int up = 0;
+	char mapraw[sizeof(bb_qmux.uim_map_raw) * 2 + 1];
+	char i32hex[sizeof(bb_uim_last32_tlv14) * 2 + 1];
+	static const char hx[] = "0123456789abcdef";
+	uint32_t mlen = bb_qmux.uim_map_raw_len < sizeof(bb_qmux.uim_map_raw) ? bb_qmux.uim_map_raw_len
+	                                                                   : (uint32_t)sizeof(bb_qmux.uim_map_raw);
+
+	if (!bb_published) {
+		return -1;
+	}
+	IOLockLock(bb_lock);
+	for (uint32_t i = 0; i < mlen; i++) {
+		mapraw[2 * i] = hx[bb_qmux.uim_map_raw[i] >> 4];
+		mapraw[2 * i + 1] = hx[bb_qmux.uim_map_raw[i] & 15];
+	}
+	mapraw[2 * mlen] = 0;
+	for (uint32_t i = 0; i < bb_uim_last32_tlv14_len; i++) {
+		i32hex[2 * i] = hx[bb_uim_last32_tlv14[i] >> 4];
+		i32hex[2 * i + 1] = hx[bb_uim_last32_tlv14[i] & 15];
+	}
+	i32hex[2 * bb_uim_last32_tlv14_len] = 0;
+	up += snprintf(text, size,
+	    "seen=%u maps=%u rej=%u sess=%u slot=%u raw=%s card_rsp=%u known=%u gwp=%u gws=%u g1xp=%u g1xs=%u nslots=%u xlate=%u i32len=%u i32=%s",
+	    bb_qmux.uim_map_seen, bb_qmux.uim_maps, bb_qmux.uim_map_rejects, bb_qmux.uim_map_session,
+	    bb_qmux.uim_map_slot, mapraw, bb_uim_info.responses, bb_uim_info.known, bb_uim_info.known ? bb_uim_info.gwp : 0xffffu,
+	    bb_uim_info.known ? bb_uim_info.gws : 0xffffu, bb_uim_info.known ? bb_uim_info.g1xp : 0xffffu,
+	    bb_uim_info.known ? bb_uim_info.g1xs : 0xffffu, bb_uim_info.nslots, bb_qmux.uim_xlate,
+	    bb_uim_last32_tlv14_len, i32hex);
+	for (unsigned st = 0; st < 4; st++) {
+		int left = (int)size - up;
+
+		if (left > 0) {
+			up += snprintf(text + up, (size_t)left, " rd%u=%u:%04x", st, bb_uim_rd_cnt[st], bb_uim_rd_file[st]);
+		}
+	}
+	for (unsigned s = 0; s < 2; s++) {
+		const struct bb_uim_slot_info *sl = &bb_uim_info.slot[s];
+		char aidhex[sizeof(sl->usim.aid) * 2 + 1];
+		uint8_t alen = sl->usim.aid_len < sizeof(sl->usim.aid) ? sl->usim.aid_len : (uint8_t)sizeof(sl->usim.aid);
+		int left = (int)size - up;
+
+		for (uint8_t i = 0; i < alen; i++) {
+			aidhex[2 * i] = hx[sl->usim.aid[i] >> 4];
+			aidhex[2 * i + 1] = hx[sl->usim.aid[i] & 15];
+		}
+		aidhex[2 * alen] = 0;
+		if (left > 0) {
+			up += snprintf(text + up, (size_t)left, " s%u=card:%u apps:%u usim:%u type:%u state:%u aidlen:%u aid:%s",
+			    s, sl->card_state, sl->apps, sl->usim.valid, sl->usim.type, sl->usim.state, alen, aidhex);
+		}
+	}
+	{
+		int mcc0 = -1, mnc0 = -1, mcc1 = -1, mnc1 = -1, left = (int)size - up;
+
+		if (bb_act.imsi_known[0]) {
+			bb_act_imsi_operator(bb_act.imsi[0], &mcc0, &mnc0);
+		}
+		if (bb_act.imsi_known[1]) {
+			bb_act_imsi_operator(bb_act.imsi[1], &mcc1, &mnc1);
+		}
+		if (left > 0) {
+			up += snprintf(text + up, (size_t)left,
+			    " act: p0=%u p1=%u mcc0=%d mnc0=%d mcc1=%d mnc1=%d actupd=%u indupd=%u ind32=%u ind33=%u indf1=%u",
+			    bb_act.iccid_known[0] ? bb_act_iccid_prefix(bb_act.iccid[0]) : 0u,
+			    bb_act.iccid_known[1] ? bb_act_iccid_prefix(bb_act.iccid[1]) : 0u, mcc0, mnc0, mcc1, mnc1,
+			    bb_uim_ident_updates, bb_uim_ind_ident_updates, bb_uim_ind_counts[0x32], bb_uim_ind_counts[0x33],
+			    bb_uim_ind_counts[0xf1]);
+		}
+	}
+	IOLockUnlock(bb_lock);
+	return up;
 }

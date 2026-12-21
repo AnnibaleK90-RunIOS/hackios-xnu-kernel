@@ -825,6 +825,16 @@ annibale_ipa_modem_stop_locked(void)
 	    __atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
 		ipa_data_gsi_teardown(false);
 	}
+	if (ipa_bringup_state.mmio_verified) {
+		uint32_t failed = ipa_gsi_vbase ? ipa_q6_halt_all_gsi_channels() : 0x1ffu;
+
+		if (failed) {
+			printf("annibale-ipa: Q6 halt unconfirmed mask=%#x\n", failed);
+			ipa_bringup_state.stage = IPA_BRINGUP_FAILED;
+			ipa_data_requested = false;
+			return;
+		}
+	}
 	if (ipa_bringup_state.stage == IPA_BRINGUP_IDLE) {
 		return;
 	}

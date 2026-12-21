@@ -34,8 +34,8 @@
  * indications a sleeping host wants; the MPSS here does not sleep behind a PCIe link, so they are answered with success and
  * counted.
  *
- * Apple's private services (0xe1 AUDIO to 0xea, numbers from libQMIParserDynamic's service-name table) do not exist on this
- * modem. Their clients get an id like any other; their requests come back to the caller as BBQ_PRIVATE.
+ * Apple's private services (0xe1 AUDIO to 0xed MAVL1, numbers from libQMIParserDynamic's service-name table, and MS 0x52)
+ * do not exist on this modem. Their clients get an id like any other; their requests come back to the caller as BBQ_PRIVATE.
  */
 #ifndef ANNIBALE_BB_QMUX_H
 #define ANNIBALE_BB_QMUX_H
@@ -64,6 +64,7 @@
 #define BBQ_CTL_REVOKE_CLIENT_ID 0x0024u
 #define BBQ_CTL_SET_DATA_FORMAT 0x0026u
 #define BBQ_CTL_SYNC            0x0027u
+#define BBQ_SERVICE_NAS         0x03u
 #define BBQ_SERVICE_WDS         0x01u
 #define BBQ_SERVICE_QOS         0x04u
 #define BBQ_QOS_BIND_DATA_PORT  0x002bu
@@ -80,6 +81,7 @@
 #define BBQ_WDS_PDP_MAX         4u
 #define BBQ_SERVICE_UIM         0x0bu
 #define BBQ_UIM_CHANGE_PROVISIONING_SESSION 0x0038u
+#define BBQ_UIM_MAP_PROVISIONING_SESSION_TO_SLOT 0x006eu /* what 23G90 sends instead of 0x0038 */
 #define BBQ_UIM_SWITCH_SLOT     0x0046u
 #define BBQ_SERVICE_DSD         0x2au
 #define BBQ_DSD_SWITCH_DDS      0x004eu
@@ -103,36 +105,152 @@
 
 #define BBQ_CHANNELS            2u      /* 0: qmux1, 1: qmux2 */
 #define BBQ_MAX_CLIENTS         128u    /* CommCenter on 23G90 opens 82 over both channels */
-#define BBQ_MUX_SERVICES        1u      /* entries of bbq_mux_service() */
+#define BBQ_MUX_SERVICES        2u      /* entries of bbq_mux_service(): NAS subscription 0 and 1 */
 /* Requests in flight on one shared port. One poll can send the whole transmit queue (128 requests) before a response is read. */
 #define BBQ_MUX_PENDING         128u
+
+#define BBQ_SERVICE_MS 0x52u
 
 static inline int
 bbq_private_service(uint32_t service)
 {
-	return service >= 0xe1u && service <= 0xeau;
+	return (service >= 0xe1u && service <= 0xedu) || service == BBQ_SERVICE_MS;
 }
 
-/* Shared-port services by table index; WDS 0x01 and QOS 0x04 stay per client (own PDP/QoS context each). */
+/* The private services whose requests the bridge takes on its own (AnnibaleBaseband.cpp bb_private); all others answer
+ * NOT_SUPPORTED without reaching the MPSS. */
+static inline int
+bbq_local_private_service(uint32_t service)
+{
+	return service == 0xe1u || service == 0xe2u || service == 0xe6u;   /* AUDIO, BSP, MAVIMS */
+}
+
+/*
+ * Apple's private message ids on the standard services (NX hakios_bb_qmux.c classify_std_msg, Q4.1). The MPSS knows none
+ * of them: some are acknowledged as success so the caller takes its compatible path, the rest are refused locally. The
+ * ones that pass through on K90 (NAS 0x00a1/0x00e6, WDS 0x00c7) keep their existing handling.
+ */
+enum bbq_apple_msg {
+	BBQ_APPLE_PASSTHROUGH = 0,
+	BBQ_APPLE_REPLY_OK,
+	BBQ_APPLE_REPLY_OK_TLV11,     /* NAS 0x1007 StartImsRegistrationUacCheck: success plus TLV 0x11 = u32(1) */
+	BBQ_APPLE_REPLY_UNSUPPORTED,
+};
+
+static inline enum bbq_apple_msg
+bbq_apple_msg_policy(uint32_t service, uint32_t message)
+{
+	switch (service) {
+	case BBQ_SERVICE_NAS:
+		switch (message) {
+		case 0x1007u:
+			return BBQ_APPLE_REPLY_OK_TLV11;
+		case 0x00e2u: case 0x010bu: case 0x1008u: case 0x555bu: case 0x5562u:
+		case 0x556au: case 0x5576u: case 0x5577u: case 0x5578u:
+			return BBQ_APPLE_REPLY_OK;
+		case 0x00ebu: case 0x00ecu:
+			return BBQ_APPLE_REPLY_UNSUPPORTED;
+		default:
+			if ((message >= 0x5556u && message <= 0x557cu) || (message >= 0x1002u && message <= 0x1006u)) {
+				return BBQ_APPLE_REPLY_UNSUPPORTED;
+			}
+			return BBQ_APPLE_PASSTHROUGH;
+		}
+	case BBQ_SERVICE_WDS:
+		switch (message) {
+		case 0x555bu: case 0x5566u: case 0x5568u: case 0x5569u: case 0x5570u:
+			return BBQ_APPLE_REPLY_OK;
+		case 0x00b1u: case 0x00e1u: case 0x0128u: case 0x0129u:
+			return BBQ_APPLE_REPLY_UNSUPPORTED;
+		default:
+			if ((message >= 0x5556u && message <= 0x5572u) || (message >= 0x00e5u && message <= 0x00e8u)) {
+				return BBQ_APPLE_REPLY_UNSUPPORTED;
+			}
+			return BBQ_APPLE_PASSTHROUGH;
+		}
+	case BBQ_SERVICE_UIM:
+		if (message >= 0x5558u && message <= 0x555fu) {
+			return BBQ_APPLE_REPLY_UNSUPPORTED;
+		}
+		return BBQ_APPLE_PASSTHROUGH;
+	case BBQ_SERVICE_DSD:
+		if (message >= 0x5550u && message <= 0x5553u) {
+			return BBQ_APPLE_REPLY_UNSUPPORTED;
+		}
+		return BBQ_APPLE_PASSTHROUGH;
+	case 0x09u:     /* VOICE */
+		if (message == 0x5562u) {
+			return BBQ_APPLE_REPLY_OK;
+		}
+		return BBQ_APPLE_PASSTHROUGH;
+	default:
+		return BBQ_APPLE_PASSTHROUGH;
+	}
+}
+
+/* Outbound TLV types the MPSS must not see (NX should_strip_outbound_tlv). VOICE 0x0020 keeps its 0x60/0x61 strip on,
+ * the same default as NX's voice_dial_tlv_strip. */
+static inline int
+bbq_strip_outbound_tlv(uint32_t service, uint32_t message, uint32_t type)
+{
+	if (service == 0x09u && message == 0x0020u && (type == 0x60u || type == 0x61u)) {
+		return 1;
+	}
+	if (type < 0x80u) {
+		return 0;
+	}
+	if (service == BBQ_SERVICE_NAS) {
+		switch (type) {
+		case 0xa0u: case 0xa1u: case 0xa2u: case 0xa3u: case 0xa4u: case 0xa6u:
+		case 0xafu: case 0xb0u: case 0xb2u: case 0xc0u: case 0xd1u: case 0xe0u:
+			return 1;
+		default:
+			return 0;
+		}
+	}
+	if (service == BBQ_SERVICE_WDS) {
+		switch (type) {
+		case 0x90u: case 0x91u: case 0x9bu: case 0x9cu: case 0xa1u: case 0xa2u:
+		case 0xaau: case 0xaeu: case 0xafu: case 0xbdu: case 0xc1u: case 0xc2u:
+		case 0xd0u: case 0xd1u: case 0xddu:
+			return 1;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}
+
+/* Shared-port services by table index. NAS 0x03 gets one shared port per subscription (0 primary, 1 secondary), so both
+ * cards keep their own modem client state and each card's serving-system indications reach only its own clients. WDS 0x01
+ * and QOS 0x04 stay per client (own PDP/QoS context each). */
 static inline uint32_t
 bbq_mux_service(unsigned m)
 {
-	static const uint8_t services[BBQ_MUX_SERVICES] = {
-		0x03u,  /* NAS */
-	};
-	return m < BBQ_MUX_SERVICES ? services[m] : 0u;
+	return m < BBQ_MUX_SERVICES ? 0x03u : 0u;
 }
 
-/* The table index of `service`, or -1 if its clients have ports of their own. */
+static inline uint32_t
+bbq_mux_subscription(unsigned m)
+{
+	return m < BBQ_MUX_SERVICES ? m : 0u;
+}
+
+/* The table index of `service` for the primary subscription, or -1 if its clients have ports of their own. */
 static inline int
 bbq_mux_index(uint32_t service)
 {
-	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
-		if (bbq_mux_service(m) == service) {
-			return (int)m;
-		}
+	return service == 0x03u ? 0 : -1;
+}
+
+/* The table index of `service` and subscription `sub`, or -1 if that subscription has no shared port. */
+static inline int
+bbq_mux_index_sub(uint32_t service, uint32_t sub)
+{
+	if (service != 0x03u || sub >= BBQ_MUX_SERVICES) {
+		return -1;
 	}
-	return -1;
+	return (int)sub;
 }
 
 /* A request in flight on a shared port: the bridge's transaction and the client's it stands for. */
@@ -148,6 +266,7 @@ struct bbq_mux {
 	uint32_t waiting, order;
 	uint16_t next_txn;
 	uint8_t reopen;                         /* the MPSS restarted: the port open now takes no more requests */
+	uint8_t bound;                          /* NAS Bind Subscription (0x45) on this port succeeded */
 	uint32_t answered, indications;
 	uint32_t dropped;                       /* responses to no request in flight: unknown, given up, or the client gone */
 	uint32_t evicted;                       /* requests given up while in flight: the table was full, or the port closed */
@@ -158,6 +277,7 @@ enum bbq_state { BBQ_FREE = 0, BBQ_OPEN, BBQ_CLOSING };
 struct bbq_client {
 	uint8_t state, channel, service, cid;
 	uint8_t private_service;
+	uint8_t subscription;                   /* NAS subscription this client bound to (0 primary, 1 secondary) */
 	uint32_t node, port;
 	uint64_t generation, server_generation;
 	/* WDS session tracking for this client's PDN (task-9 step 2, NX qmux state model). Zeroed at alloc. */
@@ -179,6 +299,10 @@ struct bbq_bridge {
 	uint64_t next_generation;
 	uint32_t dropped, ctl_accepted, private_requests, last_ctl;
 	uint8_t no_wds;
+	uint8_t uim_map_session, uim_map_slot;    /* last 0x006e mapping: provisioning session, UIM slot */
+	uint8_t uim_map_raw[24], uim_map_raw_len; /* TLVs of the last 0x006e request */
+	uint32_t uim_maps, uim_map_rejects, uim_map_seen, apple_msgs_ok, apple_msgs_unsupported, tlvs_stripped;
+	uint32_t uim_xlate;                      /* UIM session types translated from Apple's to QMI's */
 };
 
 enum bbq_action {
@@ -193,6 +317,7 @@ struct bbq_result {
 	uint32_t len, node, port;
 	int slot;                               /* the client concerned, -1 if none */
 	uint8_t channel, service, cid;
+	uint8_t subscription;                   /* subscription the request is routed on (NAS only) */
 	uint16_t message;
 	uint8_t rewritten;
 	/* WDS reconciliation outcome for the caller (0 unless bbq_modem matched a tracked WDS request). */
@@ -203,7 +328,8 @@ struct bbq_result {
 enum bbq_wds_event {
 	BBQ_WDS_EVT_NONE = 0, BBQ_WDS_EVT_BIND_OK = 1u << 0, BBQ_WDS_EVT_BIND_FAIL = 1u << 1,
 	BBQ_WDS_EVT_START_OK = 1u << 2, BBQ_WDS_EVT_START_FAIL = 1u << 3, BBQ_WDS_EVT_STOP_OK = 1u << 4,
-	BBQ_WDS_EVT_IPFAM_OK = 1u << 5, BBQ_WDS_EVT_RUNTIME_OK = 1u << 6, BBQ_WDS_EVT_DOWN = 1u << 7
+	BBQ_WDS_EVT_IPFAM_OK = 1u << 5, BBQ_WDS_EVT_RUNTIME_OK = 1u << 6, BBQ_WDS_EVT_DOWN = 1u << 7,
+	BBQ_WDS_EVT_ATTACH_NOTIFY = 1u << 8
 };
 
 static inline uint32_t bbq_rd16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
@@ -277,6 +403,19 @@ bbq_tlv_result(uint8_t *p, uint32_t error)
 	bbq_wr16(p + 3, error ? 1u : 0u);
 	bbq_wr16(p + 5, error);
 	return 7;
+}
+/* QMI error of a response SDU (flags, txn, msg, len, TLVs): result != 0 or error != 0, 0 on success. */
+static inline uint32_t
+bbq_qmi_error(const uint8_t *sdu, uint32_t n)
+{
+	uint32_t vlen = 0;
+	const uint8_t *v = n > BBQ_SDU_HDR ? bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x02, &vlen) : BBQ_NULL;
+
+	if (v == BBQ_NULL || vlen < 4u) {
+		return 0;
+	}
+	uint32_t result = bbq_rd16(v), error = bbq_rd16(v + 2);
+	return result != 0 ? (error != 0 ? error : result) : error;
 }
 static inline uint32_t
 bbq_wda_encode_get_format(uint8_t *out, uint32_t room, uint32_t ep_type, uint32_t iface_id, uint32_t txn)
@@ -410,7 +549,7 @@ bbq_alloc_client(struct bbq_bridge *b, uint32_t channel, uint32_t service, uint3
 static inline void
 bbq_mux_forget(struct bbq_bridge *b, unsigned slot)
 {
-	int m = bbq_mux_index(b->client[slot].service);
+	int m = bbq_mux_index_sub(b->client[slot].service, b->client[slot].subscription);
 	struct bbq_mux *x = m >= 0 ? &b->mux[m] : BBQ_NULL;
 
 	for (unsigned i = 0; x != BBQ_NULL && x->waiting != 0 && i < BBQ_MUX_PENDING; i++) {
@@ -548,6 +687,85 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 	return r;
 }
 
+/*
+ * Copy a QMUX frame into `out` without the outbound TLV types bbq_strip_outbound_tlv() refuses for this service and
+ * message. Returns the new length, or 0 when nothing was stripped or the SDU does not parse. The caller forwards `out`
+ * in place of the original frame. `out` must not alias `frame`.
+ */
+static inline uint32_t
+bbq_strip_outbound(const uint8_t *frame, uint32_t n, uint8_t *out, uint32_t room)
+{
+	const uint8_t *sdu = frame + BBQ_HDR, *t;
+	uint32_t tlen, off = 0, kept = 0, removed = 0, w = BBQ_SDU_HDR, service, message;
+
+	if (n < BBQ_HDR + BBQ_SDU_HDR || room < n || sdu[0] != BBQ_REQUEST) {
+		return 0;
+	}
+	service = frame[4];
+	message = bbq_rd16(sdu + 3);
+	tlen = bbq_rd16(sdu + 5);
+	if (BBQ_SDU_HDR + tlen != n - BBQ_HDR) {
+		return 0;
+	}
+	t = sdu + BBQ_SDU_HDR;
+	while (off + 3u <= tlen) {
+		uint32_t len = bbq_rd16(t + off + 1);
+		if (off + 3u + len > tlen) {
+			return 0;
+		}
+		if (bbq_strip_outbound_tlv(service, message, t[off])) {
+			removed++;
+		} else {
+			kept += 3u + len;
+		}
+		off += 3u + len;
+	}
+	if (off != tlen || removed == 0 || BBQ_HDR + BBQ_SDU_HDR + kept > room) {
+		return 0;
+	}
+	__builtin_memcpy(out, frame, BBQ_HDR + BBQ_SDU_HDR);
+	w = BBQ_HDR + BBQ_SDU_HDR;
+	for (off = 0; off < tlen;) {
+		uint32_t len = bbq_rd16(t + off + 1);
+		if (!bbq_strip_outbound_tlv(service, message, t[off])) {
+			for (uint32_t j = 0; j < 3u + len; j++) {
+				out[w++] = t[off + j];
+			}
+		}
+		off += 3u + len;
+	}
+	bbq_wr16(out + BBQ_HDR + 5, kept);
+	bbq_wr16(out + 1, (uint32_t)(w - 1u));
+	return w;
+}
+
+/* The provisioning session and UIM slot of a 0x006e MapProvisioningSessionToSlot request: TLV 0x01 {session, slot}, else
+ * TLV 0x10 {slot}. Returns 1 and fills them when at least the session is present. */
+static inline int
+bbq_uim_map_parse(const uint8_t *sdu, uint32_t n, uint8_t *session, uint8_t *slot)
+{
+	uint32_t tlen, vlen = 0;
+	const uint8_t *v;
+
+	if (n < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n) {
+		return 0;
+	}
+	tlen = BBQ_SDU_HDR + bbq_rd16(sdu + 5);
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, tlen - BBQ_SDU_HDR, 0x01, &vlen);
+	if (v != BBQ_NULL && vlen >= 1u) {
+		*session = v[0];
+		*slot = vlen >= 2u ? v[1] : 1u;
+		return 1;
+	}
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, tlen - BBQ_SDU_HDR, 0x10, &vlen);
+	if (v != BBQ_NULL && vlen >= 1u) {
+		*session = 0;
+		*slot = v[0];
+		return 1;
+	}
+	return 0;
+}
+
 /* One write from the host on QMUX channel `channel` (one frame per write). */
 static inline struct bbq_result
 bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, uint8_t *out, uint32_t room)
@@ -576,6 +794,7 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 	r.slot = slot;
 	r.service = (uint8_t)service;
 	r.cid = (uint8_t)cid;
+	r.subscription = b->client[slot].subscription;
 	r.message = (uint16_t)bbq_rd16(s + 3);
 	r.len = n - BBQ_HDR;
 	if (service == BBQ_SERVICE_WDS && r.message == BBQ_WDS_DELETE_ALL_PROFILES) {
@@ -608,6 +827,45 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 		b->private_requests++;
 		r.action = BBQ_PRIVATE;
 		return r;
+	}
+	if (service == BBQ_SERVICE_UIM && r.message == BBQ_UIM_MAP_PROVISIONING_SESSION_TO_SLOT) {
+		uint8_t session = 0, uim_slot = 1;
+		uint32_t tlen = bbq_rd16(s + 5);
+
+		b->uim_map_seen++;
+		b->uim_map_raw_len = tlen < sizeof(b->uim_map_raw) ? (uint8_t)tlen : (uint8_t)sizeof(b->uim_map_raw);
+		memcpy(b->uim_map_raw, s + BBQ_SDU_HDR, b->uim_map_raw_len);
+		if (bbq_uim_map_parse(s, r.len, &session, &uim_slot)) {
+			b->uim_map_session = session;
+			b->uim_map_slot = uim_slot;
+			b->uim_maps++;
+		} else {
+			b->uim_map_rejects++;
+		}
+		/* K90's MPSS takes 0x006e natively (CAP-A: err 0, then the main subscription registers), so it goes on to the modem. */
+	}
+	{
+		enum bbq_apple_msg pol = bbq_apple_msg_policy(service, r.message);
+
+		if (pol == BBQ_APPLE_REPLY_OK || pol == BBQ_APPLE_REPLY_OK_TLV11 || pol == BBQ_APPLE_REPLY_UNSUPPORTED) {
+			static const uint8_t uac_ok[7] = { 0x11, 4, 0, 1, 0, 0, 0 };
+			uint32_t n2 = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid,
+			    pol == BBQ_APPLE_REPLY_UNSUPPORTED ? BBQ_ERR_NOT_SUPPORTED : 0u,
+			    pol == BBQ_APPLE_REPLY_OK_TLV11 ? uac_ok : BBQ_NULL, pol == BBQ_APPLE_REPLY_OK_TLV11 ? 7u : 0u,
+			    out, room);
+			if (n2 != 0) {
+				r.len = n2;
+				r.action = BBQ_REPLY;
+			} else {
+				b->dropped++;
+			}
+			if (pol == BBQ_APPLE_REPLY_OK) {
+				b->apple_msgs_ok++;
+			} else {
+				b->apple_msgs_unsupported++;
+			}
+			return r;
+		}
 	}
 	if (service == BBQ_SERVICE_WDS) {
 		/* Only the data endpoint needs translation. The profile belongs to CommCenter. */
@@ -666,6 +924,14 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 		case BBQ_WDS_GET_SETTINGS:
 			c->wds_runtime_pending = 1;
 			c->wds_runtime_txn = (uint16_t)bbq_rd16(s + 1);
+			break;
+		case 0x00afu:
+			/* WDS Bind Subscription: keep the client's subscription for diagnostics and slot2 fixes. */
+			v = bbq_tlv(tlvs, tlen, 0x01, &vlen);
+			if (v != BBQ_NULL && vlen >= 1u && v[0] >= 1u && v[0] <= BBQ_MUX_SERVICES) {
+				/* WDS uses 1-based subscription ids; the bridge and NAS use 0-based. */
+				c->subscription = (uint8_t)(v[0] - 1u);
+			}
 			break;
 		default:
 			break;
@@ -731,6 +997,42 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 			r.len -= removed;
 		}
 	}
+	/*
+	 * American Apple's private service dispatcher answers private services on its own; the ones it leaves to the
+	 * caller (AUDIO/BSP/MAVIMS) may still carry standard-proto message ids -> only strip for the services that do
+	 * not have local handlers.
+	 */
+	/* NAS 0x33 keeps its own strip in AnnibaleBasebandPolicy.inc: Apple-only is answered here, mixed is cleaned and
+	 * forwarded by the worker with a log line; stripping it here would take that decision away. */
+	if (!r.rewritten && (service == BBQ_SERVICE_NAS || service == BBQ_SERVICE_WDS || service == 0x09u) &&
+	    !(service == BBQ_SERVICE_NAS && r.message == 0x33u)) {
+		uint32_t n2 = bbq_strip_outbound(f, n, out, room);
+
+		if (n2 != 0) {
+			if (service == BBQ_SERVICE_NAS && r.message == 0x0003u &&
+			    n2 == BBQ_HDR + BBQ_SDU_HDR) {
+				/* An Apple-only 0x0003 emptied by the TLV strip: answer OK locally, the MPSS
+				 * rejects an empty Register Indications with 0x0011 (NX does the same). */
+				uint32_t l0 = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid, 0, BBQ_NULL, 0, out, room);
+
+				if (l0 != 0) {
+					r.rewritten = 1;
+					r.len = l0;
+					r.action = BBQ_REPLY;
+					return r;
+				}
+				b->dropped++;
+				return bbq_result_none(channel);
+			}
+			r.rewritten = 1;
+			r.len = n2 - BBQ_HDR;
+			r.node = b->client[slot].node;
+			r.port = b->client[slot].port;
+			b->tlvs_stripped++;
+			r.action = BBQ_FORWARD;
+			return r;
+		}
+	}
 	r.action = BBQ_FORWARD;
 	r.node = b->client[slot].node;
 	r.port = b->client[slot].port;
@@ -772,13 +1074,13 @@ bbq_mux_find(struct bbq_mux *x, uint32_t txn)
  * has a port of its own. With every entry in flight, the oldest request is given up and counted in `evicted`.
  */
 static inline uint32_t
-bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn)
+bbq_mux_track_mux(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn, unsigned m)
 {
 	struct bbq_mux_request *q = BBQ_NULL, *oldest;
 	struct bbq_mux *x;
-	int m;
 
-	if (!bbq_queued_client_current(b, slot, generation) || (m = bbq_mux_index(b->client[slot].service)) < 0) {
+	if (m >= BBQ_MUX_SERVICES || !bbq_queued_client_current(b, slot, generation) ||
+	    b->client[slot].service != bbq_mux_service(m)) {
 		return 0;
 	}
 	x = &b->mux[m];
@@ -806,6 +1108,15 @@ bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t
 	q->slot = (uint8_t)slot;
 	x->waiting++;
 	return q->txn;
+}
+
+/* Track on the client's current subscription; the worker uses bbq_mux_track_mux() with the mux snapshot it chose the port from. */
+static inline uint32_t
+bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn)
+{
+	int m = bbq_mux_index_sub(b->client[slot].service, b->client[slot].subscription);
+
+	return m < 0 ? 0u : bbq_mux_track_mux(b, slot, generation, client_txn, (unsigned)m);
 }
 
 /* NAS indications register leaving a shared port: CC clients turn off indications others wait for (0x24/0x4e/0x51 never
@@ -885,12 +1196,15 @@ bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, co
 			b->mux[m].dropped++;
 			return r;
 		}
+		if (bbq_rd16(sdu + 3) == 0x0045u && bbq_qmi_error(sdu, n) == 0) {
+			b->mux[m].bound = 1;
+		}
 		b->mux[m].answered++;
 	} else {
 		for (i = first; i < BBQ_MAX_CLIENTS && c == BBQ_NULL; i++) {
 			const struct bbq_client *k = &b->client[i];
-			if (k->state == BBQ_OPEN && bbq_mux_index(k->service) == (int)m && k->node == node && k->port == port &&
-			    bbq_client_current(b, k)) {
+			if (k->state == BBQ_OPEN && bbq_mux_index_sub(k->service, k->subscription) == (int)m &&
+			    k->node == node && k->port == port && bbq_client_current(b, k)) {
 				c = k;
 			}
 		}
@@ -924,7 +1238,8 @@ bbq_mux_idle(const struct bbq_bridge *b, unsigned m)
 		return 1;
 	}
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-		if (b->client[i].state == BBQ_OPEN && bbq_mux_index(b->client[i].service) == (int)m) {
+		if (b->client[i].state == BBQ_OPEN &&
+		    bbq_mux_index_sub(b->client[i].service, b->client[i].subscription) == (int)m) {
 			return 0;
 		}
 	}
@@ -941,6 +1256,7 @@ bbq_mux_closed(struct bbq_bridge *b, unsigned m)
 		return;
 	}
 	x->reopen = 0;
+	x->bound = 0;
 	for (unsigned i = 0; x->waiting != 0 && i < BBQ_MUX_PENDING; i++) {
 		if (x->request[i].generation != 0) {
 			x->request[i].generation = 0;
@@ -963,6 +1279,12 @@ bbq_modem(struct bbq_bridge *b, unsigned slot, uint32_t node, uint32_t port, con
 	    BBQ_HDR + n > room || BBQ_HDR + n > 0xffffu || !bbq_client_current(b, c)) {
 		b->dropped++;
 		return r;
+	}
+	r.subscription = c->subscription;
+	if (c->service == BBQ_SERVICE_WDS && sdu[0] == BBQ_INDICATION && bbq_rd16(sdu + 3) == 0x00c6u) {
+		r.wds_mux = c->wds_mux_id;
+		r.wds_ip_ver = c->wds_ip_ver;
+		r.wds_event |= BBQ_WDS_EVT_ATTACH_NOTIFY;
 	}
 	if (c->service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE) {
 		/* Reconcile tracked WDS requests (task-9 step 2); the response still goes to the client unchanged. */
@@ -1075,6 +1397,7 @@ bbq_restart(struct bbq_bridge *b, uint8_t *out, uint32_t room)
 	}
 	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
 		b->mux[m].reopen = 1;
+		b->mux[m].bound = 0;
 	}
 	return bbq_ctl_message(out, room, BBQ_CTL_INDICATION, 0, BBQ_CTL_SYNC, 0, 0, BBQ_NULL, 0);
 }

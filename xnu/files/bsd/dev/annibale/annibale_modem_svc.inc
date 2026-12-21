@@ -600,22 +600,27 @@ struct rmtfs_caller {
 
 static struct {
 	uint8_t  dms_mode, uim_card, uim_err, loc_sv;
+	uint8_t  gw_known;
 	uint16_t dms_err, loc_err;
+	uint16_t gwp, gws;                      /* GW provisioning session indices, 0xffff unassigned */
 	uint32_t loc_rev, loc_fix;
 	int32_t  loc_eng;
 } modem_loc_diag = {
 	.dms_mode = 0xffu, .uim_card = 0xffu, .uim_err = 0xffu, .loc_eng = -1, .loc_fix = 0xffu,
+	.gwp = 0xffffu, .gws = 0xffffu,
 };
 
 static void
 modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb)
 {
 	snprintf(out, cap,
-	    "dms_mode=%u dms_err=%u uim_card=%u uim_err=%u loc_reg=%u loc_fb=%u loc_err=%u loc_rev=%u loc_sv=%u loc_eng=%d loc_fix=%u",
+	    "dms_mode=%u dms_err=%u uim_card=%u uim_err=%u loc_reg=%u loc_fb=%u loc_err=%u loc_rev=%u loc_sv=%u loc_eng=%d loc_fix=%u gwp=%u gws=%u",
 	    modem_loc_diag.dms_mode, modem_loc_diag.dms_err,
 	    modem_loc_diag.uim_card, modem_loc_diag.uim_err,
 	    loc_reg ? 1u : 0u, loc_fb ? 1u : 0u, modem_loc_diag.loc_err,
-	    modem_loc_diag.loc_rev, modem_loc_diag.loc_sv, modem_loc_diag.loc_eng, modem_loc_diag.loc_fix);
+	    modem_loc_diag.loc_rev, modem_loc_diag.loc_sv, modem_loc_diag.loc_eng, modem_loc_diag.loc_fix,
+	    modem_loc_diag.gw_known ? modem_loc_diag.gwp : 0xffffu,
+	    modem_loc_diag.gw_known ? modem_loc_diag.gws : 0xffffu);
 }
 
 static bool

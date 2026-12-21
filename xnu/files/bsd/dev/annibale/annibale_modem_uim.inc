@@ -119,6 +119,9 @@ modem_uim_parse_card_slots(const uint8_t *cv, uint16_t clen, size_t off, uint8_t
 	if (off == clen) {
 		modem_loc_diag.uim_card = rep_card;
 		modem_loc_diag.uim_err = rep_err;
+		modem_loc_diag.gwp = primary;
+		modem_loc_diag.gws = secondary;
+		modem_loc_diag.gw_known = 1;
 		*sim_state_out = best_sim;
 		modem_uim_report_app("gw_primary", primary == 0xffffu ? "unassigned" : primary_app.found ? "valid" : "invalid",
 		    primary, &primary_app);

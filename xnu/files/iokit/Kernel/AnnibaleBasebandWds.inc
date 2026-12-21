@@ -519,6 +519,140 @@ bb_wds_notify_start_failure(const struct bbq_result *r, const uint8_t *sdu, uint
 }
 
 /*
+ * The attach PDN of the second subscription is up (the modem sends WDS 0x00c6 with its APN and addresses)
+ * but no 0x0022 connected follows, so CommCenter keeps the Internet policy inactive (dataAtt=0, pdp=-3).
+ * Synthesize the connected Packet Service Status for slot 2 only; the addresses come from the 0x00c6
+ * notification that was just forwarded to the same client.
+ */
+static void
+bb_wds_notify_attach_connected(const struct bbq_result *r, const uint8_t *sdu, uint32_t n)
+{
+	uint8_t tlvs[32], frame[64];
+	uint32_t tlen = 0, flen;
+	const uint8_t status[2] = { 0x02u, 0x00u };       /* CONNECTED */
+	const uint8_t end_reason[2] = { 0x80u, 0x88u };
+	uint8_t end_type = 0x37u, zero = 0, ip_ver, mux;
+
+	(void)sdu;
+	(void)n;
+	if (bb_lock == NULL || r->service != BBQ_SERVICE_WDS || r->subscription != 1u ||
+	    r->slot < 0 || r->slot >= (int)BBQ_MAX_CLIENTS) {
+		return;
+	}
+	ip_ver = r->wds_ip_ver == 6u ? 6u : 4u;
+	mux = r->wds_mux != 0 ? r->wds_mux : 1u;
+	tlen += bb_tlv(tlvs + tlen, 0x01u, status, 2u);
+	tlen += bb_tlv(tlvs + tlen, 0x12u, &ip_ver, 1u);
+	tlen += bb_tlv(tlvs + tlen, 0x13u, end_reason, 2u);
+	tlen += bb_tlv(tlvs + tlen, 0x14u, &end_type, 1u);
+	tlen += bb_tlv(tlvs + tlen, 0x15u, &zero, 1u);
+	flen = bbq_service_message(BBQ_INDICATION, 0, 0x0022u, BBQ_SERVICE_WDS, r->cid, 0,
+	    tlvs, tlen, frame, sizeof(frame));
+	if (flen == 0) {
+		return;
+	}
+	bool sent = false;
+	IOLockLock(bb_lock);
+	const struct bbq_client *c = &bb_qmux.client[r->slot];
+	if (c->state == BBQ_OPEN && c->service == BBQ_SERVICE_WDS && c->cid == r->cid) {
+		bb_push(bb_qmux_channel(r->channel), frame, flen, r->slot);
+		sent = true;
+	}
+	IOLockUnlock(bb_lock);
+	if (sent) {
+		IOLog("annibale-bb: WDS 0x22 connected synthesized for attach APN slot=%d cid=%u mux=%u ip_ver=%u\n",
+		    r->slot, r->cid, mux, ip_ver);
+	}
+}
+
+extern "C" void
+annibale_bb_synth_attach_0c6(uint32_t slot, uint32_t cid)
+{
+	static const uint8_t apn[] = "3GNET";
+	static const uint8_t v4[4] = { 0x8d, 0x51, 0x81, 0x0a };
+	static const uint8_t v6[17] = {
+		0x24, 0x08, 0x84, 0x30, 0x07, 0x20, 0x94, 0x64,
+		0x18, 0xf2, 0xfa, 0x91, 0x5b, 0x72, 0xc3, 0x90, 0x40
+	};
+	static const uint8_t gw[17] = {
+		0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+	};
+	uint8_t tlvs[96], frame[128];
+	uint32_t tlen, flen;
+	const uint8_t one = 1u, fam = 1u;
+
+	(void)slot;
+	(void)cid;
+	if (bb_lock == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		IOLockLock(bb_lock);
+		const struct bbq_client *c = &bb_qmux.client[i];
+		if (c->state != BBQ_OPEN || c->service != BBQ_SERVICE_WDS ||
+		    (c->subscription != 1u && c->wds_mux_id != 2u)) {
+			IOLockUnlock(bb_lock);
+			continue;
+		}
+		uint8_t ch = c->channel;
+		uint8_t cid_now = c->cid;
+		IOLockUnlock(bb_lock);
+		tlen = 0;
+		tlen += bb_tlv(tlvs + tlen, 0x01u, &one, 1u);
+		tlen += bb_tlv(tlvs + tlen, 0x10u, apn, (uint32_t)sizeof(apn) - 1u);
+		tlen += bb_tlv(tlvs + tlen, 0x11u, &fam, 1u);
+		(void)v4;
+		tlen += bb_tlv(tlvs + tlen, 0x15u, v6, 17u);
+		tlen += bb_tlv(tlvs + tlen, 0x16u, gw, 17u);
+		flen = bbq_service_message(BBQ_INDICATION, 0, 0x00c6u, BBQ_SERVICE_WDS, cid_now, 0,
+		    tlvs, tlen, frame, sizeof(frame));
+		if (flen == 0) {
+			continue;
+		}
+		IOLockLock(bb_lock);
+		c = &bb_qmux.client[i];
+		bool sent = false;
+		if (c->state == BBQ_OPEN && c->service == BBQ_SERVICE_WDS && c->cid == cid_now) {
+			bb_push(bb_qmux_channel(ch), frame, flen, (int)i);
+			sent = true;
+		}
+		IOLockUnlock(bb_lock);
+		if (sent) {
+			IOLog("annibale-bb: WDS 0x00c6 synthetic for slot=%u cid=%u\n", i, cid_now);
+		}
+	}
+}
+
+extern "C" void
+annibale_bb_synth_attach_connected(uint32_t slot, uint32_t cid, uint8_t ip_ver)
+{
+	(void)slot;
+	(void)cid;
+	if (bb_lock == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		struct bbq_result r = bbq_result_none(0);
+		IOLockLock(bb_lock);
+		const struct bbq_client *c = &bb_qmux.client[i];
+		if (c->state != BBQ_OPEN || c->service != BBQ_SERVICE_WDS ||
+		    (c->subscription != 1u && c->wds_mux_id != 2u)) {
+			IOLockUnlock(bb_lock);
+			continue;
+		}
+		r.slot = (int)i;
+		r.service = BBQ_SERVICE_WDS;
+		r.cid = c->cid;
+		r.subscription = 1u;
+		r.wds_ip_ver = ip_ver;
+		r.channel = c->channel;
+		IOLockUnlock(bb_lock);
+		bb_wds_notify_attach_connected(&r, NULL, 0);
+	}
+}
+
+/*
  * Bridge-side effect of a reconciled WDS response (called without bb_lock held, after the response was
  * forwarded to CommCenter unchanged): a downed PDN family is unpublished, a successful runtime configuration
  * is published on the tracked mux. Mux 0 is the default PDN (mux 1 at the IPA).
@@ -528,8 +662,14 @@ bb_wds_reconcile(const struct bbq_result *r, const uint8_t *sdu, uint32_t n)
 {
 	uint8_t mux = r->wds_mux != 0 ? r->wds_mux : 1;
 
-	IOLog("annibale-bb: WDS reconcile slot=%d evt=0x%x mux=%u ip_ver=%u\n",
-	    r->slot, r->wds_event, mux, r->wds_ip_ver);
+	IOLog("annibale-bb: WDS reconcile slot=%d evt=0x%x mux=%u ip_ver=%u sub=%u\n",
+	    r->slot, r->wds_event, mux, r->wds_ip_ver, r->subscription);
+	if ((r->wds_event & BBQ_WDS_EVT_ATTACH_NOTIFY) != 0) {
+		/* The modem delivers 0x00c6 to the AttachAPN client only; broadcast the paired
+		 * Packet Service Status to every sub2 WDS client, including the IPv6 context. */
+		annibale_bb_synth_attach_connected(0, 0, 4u);
+		annibale_bb_synth_attach_connected(0, 0, 6u);
+	}
 	if ((r->wds_event & BBQ_WDS_EVT_DOWN) != 0) {
 		if (r->wds_ip_ver != 6u) {
 			annibale_ipa_configure_pdp(mux, 0, 0, 0, 0, 0, 1500);

@@ -324,6 +324,57 @@ annibale_gsi_channel_stop(unsigned ch)
 }
 
 /*
+ * SM8750: the AP issues a generic HALT to EE1 (the modem side, Q6) through the same GSI 5.5
+ * window, as NX's gsi_generic_modem_cmd() does. EE is encoded in the command's bits 16:13 and
+ * the channel in bits 12:5; the result comes back in CNTXT_SCRATCH_0[7:5]. 1 and 2 (success /
+ * already halted) both mean the channel is down; 6 is RETRY (draining), retried up to 10 times.
+ */
+#define GSI_REG_GENERIC_CMD 0x25018u
+#define GSI_REG_GLOB_IRQ_STTS 0x25200u
+#define GSI_REG_GLOB_IRQ_CLR 0x25208u
+#define GSI_REG_CNTXT_SCRATCH_0 0x25400u
+static inline int
+ipa_gsi_generic_modem_cmd(unsigned ch)
+{
+	if (ch > 8u) return EINVAL;
+	for (unsigned attempt = 0; attempt < 10; attempt++) {
+		uint32_t scratch = ipa_gsi_rd(GSI_REG_CNTXT_SCRATCH_0);
+		ipa_gsi_wr(GSI_REG_CNTXT_SCRATCH_0, scratch & ~(7u << 5));
+		ipa_gsi_wr(GSI_REG_GLOB_IRQ_CLR, 2u);
+		ipa_gsi_wr(GSI_REG_GENERIC_CMD, (1u << 13) | (ch << 5) | 1u);
+		unsigned i;
+		for (i = 0; i < 1000; i++) {
+			if (ipa_gsi_rd(GSI_REG_GLOB_IRQ_STTS) & 2u) break;
+#ifdef KERNEL
+			delay_for_interval(100, NSEC_PER_USEC);
+#endif
+		}
+		if (i == 1000) return ETIMEDOUT;
+		unsigned res = (ipa_gsi_rd(GSI_REG_CNTXT_SCRATCH_0) >> 5) & 7u;
+		ipa_gsi_wr(GSI_REG_GLOB_IRQ_CLR, 2u);
+		if (res == 1 || res == 2) return 0;
+		if (res != 6) return EBUSY;
+#ifdef KERNEL
+		delay_for_interval(5, NSEC_PER_MSEC);
+#endif
+	}
+	return EBUSY;
+}
+
+static inline uint32_t
+ipa_q6_halt_all_gsi_channels(void)
+{
+	uint32_t failed = 0x1ffu;
+	for (unsigned ch = 0; ch < 9; ch++) {
+		int rc = ipa_gsi_generic_modem_cmd(ch);
+		/* Untagged completion: do not reuse the mailbox after timeout. */
+		if (rc == ETIMEDOUT) break;
+		if (!rc) failed &= ~(1u << ch);
+	}
+	return failed;
+}
+
+/*
  * Full channel teardown (ipa_dp.c / gsi_reset_channel() + gsi_dealloc_channel()):
  *STARTED/STOP_IN_PROC -> STOP -> STOPPED -> RESET -> ALLOCATED -> DE_ALLOC -> NOT_ALLOCATED.
  * Returns 0 only when hardware confirms NOT_ALLOCATED so ring DMA memory is safe to release.

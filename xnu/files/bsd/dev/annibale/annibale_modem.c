@@ -244,13 +244,41 @@ modem_sahara_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_sahara, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, modem_sahara_sysctl, "A", "Baseband bridge Sahara counters");
 
+extern int annibale_bb_dsds_status(char *text, unsigned size);
+
+static int
+modem_dsds_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[2048];
+	int length = annibale_bb_dsds_status(text, sizeof(text));
+
+	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_dsds, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_dsds_sysctl, "A", "Baseband bridge DSDS NAS diagnostics");
+
+extern int annibale_bb_uim_status(char *text, unsigned size);
+
+static int
+modem_uim_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[1024];
+	int length = annibale_bb_uim_status(text, sizeof(text));
+
+	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_uim, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_uim_status_sysctl, "A", "Baseband bridge UIM card status and provisioning diagnostics");
+
 static int sysctl_modem_state = MODEM_STATE_OFF;
 static int sysctl_cellular_bars = 0;
 static int sysctl_cellular_sim_state = 0;
 static int sysctl_cellular_rsrp = -140;
 static char sysctl_cellular_rat[16] = "None";
 static char sysctl_cellular_operator[32] = "";
-static char sysctl_modem_loc_status[128] =
+static char sysctl_modem_loc_status[192] =
     "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255";
 
 SYSCTL_INT(_kern_annibale, OID_AUTO, modem_state, CTLFLAG_RD | CTLFLAG_LOCKED,

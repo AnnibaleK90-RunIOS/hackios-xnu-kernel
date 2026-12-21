@@ -39,7 +39,7 @@
 #define BBA_EF_IMSI                     0x6f07u
 #define BBA_ICCID_BYTES                 10u
 #define BBA_IMSI_BYTES                  8u
-#define BBA_ACTIVATION_MAX              (6u * 4u + 3u + BBA_ICCID_BYTES + 3u + BBA_IMSI_BYTES)
+#define BBA_ACTIVATION_MAX              112u
 #define BBA_CHIP_INFO_MAX               (3u + 8u + 3u + 8u)
 
 /* One TLV at `out`, or 0 if it does not fit in `room`. */
@@ -60,25 +60,64 @@ bba_tlv(uint8_t *out, uint32_t room, uint8_t type, const uint8_t *value, uint32_
 
 /*
  * The TLVs of the activation indication. Without `extended`, the five iPadOS 17 ones (TLV 0x01, 0x4f, 0x50, 0x56, 0x57); with
- * it, the activation result (0x52) too, and slot one's ICCID and IMSI when known (the IMSI only with the ICCID). 0 if `room`
- * is short.
+ * it, the 23G90 additions too: DSDS/NR allowed flags (0x53, 0x54), physical-slot flags (0x58, 0x59, 0x63, 0x64), the activation
+ * result (0x52), slot two provisioned (0x51) when its identity is known, and slot one's / slot two's ICCID and IMSI (0x42/0x43,
+ * 0x46/0x47; the IMSI only with its ICCID). 0 if `room` is short.
+ *
+ * Card provisioned (0x50/0x51) is 3, not 2: the 23G90 parser's LUT is 2 -> kNotProvisioned, 3 -> kCardProvisionedStateProvisioned
+ * (breezeczz/unixnu-xigua, coachz_bb_data.h: cbd_activation_state_dual sends 3). Service provisioned (0x4f) stays 2 (kProvisioned).
+ * As in the xigua dual-slot activation, the provisioned TLVs wait for the ICCIDs: 0x4f once any slot's ICCID is known, 0x50 once
+ * slot one's is, 0x51 once slot two's is. The first indication carries only the activation state; the re-sent one after the
+ * CommCenter ICCID/IMSI reads carries the provisioned states while the baseband is already activated.
  */
 static inline uint32_t
-bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid, const uint8_t *imsi)
+bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid, const uint8_t *imsi,
+    const uint8_t *iccid2, const uint8_t *imsi2)
 {
-	static const uint8_t one[][2] = { { 0x01, 0 }, { 0x4f, 2 }, { 0x50, 2 }, { 0x56, 1 }, { 0x57, 1 }, { 0x52, 0 } };
+	static const uint8_t state = 0;               /* TLV 0x01: kActivated */
+	static const uint8_t service_provisioned = 2; /* TLV 0x4f: kProvisioned */
+	static const uint8_t card_provisioned = 3;    /* TLV 0x50/0x51: kCardProvisionedStateProvisioned (2 is kNotProvisioned) */
+	static const uint8_t accepted = 1;            /* TLV 0x56/0x57 */
+	static const uint8_t extra[][2] = {
+		{ 0x53, 1 }, { 0x54, 1 }, { 0x58, 0 }, { 0x59, 0 }, { 0x63, 0 }, { 0x64, 0 }, { 0x52, 0 }
+	};
 	uint32_t w = 0;
 
 	if (room < BBA_ACTIVATION_MAX) {
 		return 0;
 	}
-	for (uint32_t i = 0; i < (extended ? 6u : 5u); i++) {
-		w += bba_tlv(tlvs + w, room - w, one[i][0], &one[i][1], 1);
+	w += bba_tlv(tlvs + w, room - w, 0x01, &state, 1);
+	if (!extended) {
+		w += bba_tlv(tlvs + w, room - w, 0x4f, &service_provisioned, 1);
+		w += bba_tlv(tlvs + w, room - w, 0x50, &card_provisioned, 1);
+		w += bba_tlv(tlvs + w, room - w, 0x56, &accepted, 1);
+		w += bba_tlv(tlvs + w, room - w, 0x57, &accepted, 1);
+		return w;
 	}
-	if (extended && iccid != BBQ_NULL) {
+	if (iccid != BBQ_NULL || iccid2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x4f, &service_provisioned, 1);
+	}
+	if (iccid != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x50, &card_provisioned, 1);
+	}
+	if (iccid2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x51, &card_provisioned, 1);
+	}
+	w += bba_tlv(tlvs + w, room - w, 0x56, &accepted, 1);
+	w += bba_tlv(tlvs + w, room - w, 0x57, &accepted, 1);
+	for (uint32_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
+		w += bba_tlv(tlvs + w, room - w, extra[i][0], &extra[i][1], 1);
+	}
+	if (iccid != BBQ_NULL) {
 		w += bba_tlv(tlvs + w, room - w, 0x42, iccid, BBA_ICCID_BYTES);
 		if (imsi != BBQ_NULL) {
 			w += bba_tlv(tlvs + w, room - w, 0x43, imsi, BBA_IMSI_BYTES);
+		}
+	}
+	if (iccid2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x46, iccid2, BBA_ICCID_BYTES);
+		if (imsi2 != BBQ_NULL) {
+			w += bba_tlv(tlvs + w, room - w, 0x47, imsi2, BBA_IMSI_BYTES);
 		}
 	}
 	return w;
@@ -124,6 +163,21 @@ bba_uim_read_file(const uint8_t *sdu, uint32_t n)
 	}
 	file = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &len);
 	return file != BBQ_NULL && len >= 3u ? bbq_rd16(file) : 0u;
+}
+
+/* The Session Type of a UIM Read Transparent request (TLV 0x01, first byte), or 0xff when absent. */
+static inline uint32_t
+bba_uim_read_session(const uint8_t *sdu, uint32_t n)
+{
+	uint32_t len = 0;
+	const uint8_t *session;
+
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_REQUEST ||
+	    bbq_rd16(sdu + 3) != BBA_UIM_READ_TRANSPARENT) {
+		return 0xffu;
+	}
+	session = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &len);
+	return session != BBQ_NULL && len >= 1u ? session[0] : 0xffu;
 }
 
 /* The content of a successful read answer, at most `room` bytes: its length, or 0. */

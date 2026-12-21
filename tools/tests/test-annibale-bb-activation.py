@@ -34,18 +34,22 @@ int main(void) {
     uint8_t t[BBA_ACTIVATION_MAX], small[BBA_ACTIVATION_MAX - 1], m[256], ef[16], out[16];
     uint32_t n;
 
-    /* the default: the five iPadOS 17 TLVs, no result, never the card even when known */
-    n = bba_activation(t, sizeof(t), 0, NULL, NULL);
+    /* the default: the five iPadOS 17 TLVs, no result, never the card even when known; 0x50 is 3 (kCardProvisioned) */
+    n = bba_activation(t, sizeof(t), 0, NULL, NULL, NULL, NULL);
     assert(n == 20 && bbq_tlv(t, n, 0x52, &(uint32_t){0}) == NULL);
-    assert(value(t, n, 0x01, 1)[0] == 0 && value(t, n, 0x50, 1)[0] == 2 && value(t, n, 0x57, 1)[0] == 1);
+    assert(value(t, n, 0x01, 1)[0] == 0 && value(t, n, 0x50, 1)[0] == 3 && value(t, n, 0x57, 1)[0] == 1);
 
-    /* extended, without the card: activated, provisioned, result 0, both slots accepted */
-    n = bba_activation(t, sizeof(t), 1, NULL, NULL);
-    assert(n == 24);
-    assert(value(t, n, 0x01, 1)[0] == 0 && value(t, n, 0x4f, 1)[0] == 2 && value(t, n, 0x50, 1)[0] == 2);
+    /* extended, without the card: only the activation state, the flags and the result; the provisioned TLVs wait for ICCIDs */
+    n = bba_activation(t, sizeof(t), 1, NULL, NULL, NULL, NULL);
+    assert(n == 40);
+    assert(value(t, n, 0x01, 1)[0] == 0);
+    assert(bbq_tlv(t, n, 0x4f, &(uint32_t){0}) == NULL && bbq_tlv(t, n, 0x50, &(uint32_t){0}) == NULL);
     assert(value(t, n, 0x52, 1)[0] == 0 && value(t, n, 0x56, 1)[0] == 1 && value(t, n, 0x57, 1)[0] == 1);
+    assert(value(t, n, 0x53, 1)[0] == 1 && value(t, n, 0x54, 1)[0] == 1);
+    assert(value(t, n, 0x58, 1)[0] == 0 && value(t, n, 0x59, 1)[0] == 0 && value(t, n, 0x63, 1)[0] == 0 && value(t, n, 0x64, 1)[0] == 0);
+    assert(bbq_tlv(t, n, 0x51, &(uint32_t){0}) == NULL);
     assert(bbq_tlv(t, n, 0x42, &(uint32_t){0}) == NULL);
-    assert(bba_activation(small, sizeof(small), 1, NULL, NULL) == 0);
+    assert(bba_activation(small, sizeof(small), 1, NULL, NULL, NULL, NULL) == 0);
 
     /* EF_ICCID 98 10 32 54 76 98 10 32 54 f6 is 8901234567890123456 (padded with F) */
     const uint8_t ef_iccid[10] = { 0x98, 0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54, 0xf6 };
@@ -63,13 +67,25 @@ int main(void) {
     assert(!bba_imsi_from_ef(ef_empty, 2, out));
 
     /* with the card: ICCID and IMSI after the one-byte TLVs; the IMSI never alone */
-    n = bba_activation(t, sizeof(t), 0, iccid, imsi);
+    const uint8_t iccid2[10] = { 0x89, 0x86, 0x02, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x6f };
+    const uint8_t imsi2[8] = { 0x08, 0x00, 0x10, 0x12, 0x34, 0x56, 0x78, 0x9f };
+    n = bba_activation(t, sizeof(t), 0, iccid, imsi, iccid2, imsi2);
     assert(n == 20 && bbq_tlv(t, n, 0x42, &(uint32_t){0}) == NULL);
-    n = bba_activation(t, sizeof(t), 1, iccid, imsi);
-    assert(n == BBA_ACTIVATION_MAX);
+    n = bba_activation(t, sizeof(t), 1, iccid, imsi, NULL, NULL);
+    assert(n == 72);
+    assert(value(t, n, 0x4f, 1)[0] == 2 && value(t, n, 0x50, 1)[0] == 3);
     assert(memcmp(value(t, n, 0x42, 10), iccid, 10) == 0 && memcmp(value(t, n, 0x43, 8), imsi, 8) == 0);
-    n = bba_activation(t, sizeof(t), 1, NULL, imsi);
-    assert(n == 24 && bbq_tlv(t, n, 0x43, &(uint32_t){0}) == NULL);
+    assert(bbq_tlv(t, n, 0x46, &(uint32_t){0}) == NULL);
+    n = bba_activation(t, sizeof(t), 1, iccid, imsi, iccid2, imsi2);
+    assert(n == 100);
+    assert(value(t, n, 0x51, 1)[0] == 3 && value(t, n, 0x50, 1)[0] == 3);
+    assert(memcmp(value(t, n, 0x42, 10), iccid, 10) == 0 && memcmp(value(t, n, 0x43, 8), imsi, 8) == 0);
+    assert(memcmp(value(t, n, 0x46, 10), iccid2, 10) == 0 && memcmp(value(t, n, 0x47, 8), imsi2, 8) == 0);
+    n = bba_activation(t, sizeof(t), 1, NULL, imsi, NULL, NULL);
+    assert(n == 40 && bbq_tlv(t, n, 0x43, &(uint32_t){0}) == NULL);
+    n = bba_activation(t, sizeof(t), 1, NULL, NULL, iccid2, imsi2);
+    assert(n == 72 && value(t, n, 0x51, 1)[0] == 3 && bbq_tlv(t, n, 0x42, &(uint32_t){0}) == NULL);
+    assert(memcmp(value(t, n, 0x46, 10), iccid2, 10) == 0 && memcmp(value(t, n, 0x47, 8), imsi2, 8) == 0);
 
     /* ChipInfo: {chip id, serial} and the serial again as 64 bits */
     n = bba_chip_info(t, sizeof(t), 1, 0x001f30e1u, 0x4b393030u);
@@ -83,8 +99,13 @@ int main(void) {
     /* the request names the file; other messages and types name none */
     const uint8_t read_iccid[] = { 0x01, 0x03, 0x00, 0x00, 0x01, 0x00, 0x02, 0x05, 0x00, 0xe2, 0x2f, 0x02, 0x00, 0x3f };
     n = sdu(m, BBQ_REQUEST, 7, BBA_UIM_READ_TRANSPARENT, read_iccid, sizeof(read_iccid));
-    assert(bba_uim_read_file(m, n) == BBA_EF_ICCID);
+    assert(bba_uim_read_file(m, n) == BBA_EF_ICCID && bba_uim_read_session(m, n) == 0);
     assert(bba_uim_read_file(m, n - 1) == 0);
+    uint8_t read_iccid_slot2[sizeof(read_iccid)];
+    memcpy(read_iccid_slot2, read_iccid, sizeof(read_iccid));
+    read_iccid_slot2[3] = 2;
+    n = sdu(m, BBQ_REQUEST, 7, BBA_UIM_READ_TRANSPARENT, read_iccid_slot2, sizeof(read_iccid_slot2));
+    assert(bba_uim_read_session(m, n) == 2);
     m[0] = BBQ_RESPONSE;
     assert(bba_uim_read_file(m, n) == 0);
     n = sdu(m, BBQ_REQUEST, 7, 0x0021, read_iccid, sizeof(read_iccid));

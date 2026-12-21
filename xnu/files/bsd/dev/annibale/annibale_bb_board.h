@@ -156,7 +156,14 @@ bbb_control_call(struct bbb_control *s, uint32_t selector, const uint64_t *in, u
 
 	*nout = 0;
 	s->calls++;
-#define BBB_NEED(i, o) do { if (nin < (i) || room < (o)) return BBB_BAD_ARGUMENT; } while (0)
+/*
+ * `nin` and `room` are unsigned, so a literal 0 on either side would fold the comparison to
+ * "always false" under -Werror=type-limits. Stage the needs in variables first.
+ */
+#define BBB_NEED(i, o) do { \
+	uint32_t bbb_need_in = (uint32_t)(i), bbb_need_out = (uint32_t)(o); \
+	if (bbb_need_in > nin || bbb_need_out > room) return BBB_BAD_ARGUMENT; \
+} while (0)
 #define BBB_OUT(v) (out[(*nout)++] = (uint64_t)(v))
 	switch (selector) {
 	case BBB_SEL_RESET:

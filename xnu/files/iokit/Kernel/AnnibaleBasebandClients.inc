@@ -982,6 +982,8 @@ annibale_bb_start(void)
 	PE_parse_boot_argn("modem_nas_usage", &bb_usage_arg, sizeof(bb_usage_arg));
 	PE_parse_boot_argn("bb_wds_selftest", &bb_wds_selftest_arg, sizeof(bb_wds_selftest_arg));
 	PE_parse_boot_argn("bb_radio_diag", &bb_radio_diag_arg, sizeof(bb_radio_diag_arg));
+	PE_parse_boot_argn("bb_dsd_early", &bb_dsd_early_arg, sizeof(bb_dsd_early_arg));
+	PE_parse_boot_argn("bb_wds_attach", &bb_wds_attach_arg, sizeof(bb_wds_attach_arg));
 	bb_act.extended = sim_activation == 1;
 	bbb_control_init(&bb_board);
 	bbs_init(&bb_sahara);

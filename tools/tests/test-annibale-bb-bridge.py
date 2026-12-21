@@ -34,6 +34,7 @@ static uint64_t find_server(void *ctx, uint32_t service, uint32_t *node, uint32_
     case 0x0b: *node = 0; *port = 42; return uim_generation;
     case 0x2a: *node = 0; *port = 43; return 1;
     case 0x1a: *node = 0; *port = 44; return 1;
+    case 0x09: *node = 0; *port = 45; return 1;
     default: return 0;
     }
 }
@@ -318,6 +319,80 @@ static void test_qmux(void) {
     assert(r.action == BBQ_DROP && r.slot < 0 && b.client[0].state == BBQ_FREE);
 }
 
+/* Apple's private message ids and the private services the bridge answers on its own (NX Q3/Q4.1). */
+static void test_apple_messages(void) {
+    struct bbq_bridge b;
+    uint8_t f[96], t[12], sdu[64], txns[BBQ_MAX_CLIENTS];
+    uint32_t n, vlen;
+    struct bbq_result r;
+    int got[BBQ_MAX_CLIENTS];
+
+    bbq_init(&b, find_server, (void *)0x1234);
+    /* private services: AUDIO 0xe1..0xed and MS 0x52 */
+    for (uint32_t svc = 0xe1; svc <= 0xed; svc++) assert(bbq_private_service(svc));
+    assert(bbq_private_service(0x52) && bbq_private_service(0xe1) && bbq_private_service(0xed));
+    assert(!bbq_private_service(0xe0) && !bbq_private_service(0xee) && !bbq_private_service(0x51) && !bbq_private_service(0x03));
+    assert(bbq_local_private_service(0xe1) && bbq_local_private_service(0xe2) && bbq_local_private_service(0xe6));
+    assert(!bbq_local_private_service(0xe3) && !bbq_local_private_service(0x52));
+
+    /* NAS 0x1007: success plus TLV 0x11 u32(1); 0x00eb/0x5562-class: OK; 0x5556/0x1002-class: NOT_SUPPORTED; 0x0024: passthrough */
+    { int c; n = get_client(f, 1, 0x03); r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_REPLY && ctl_error() == 0); c = r.cid;
+      n = qmi_request(f, 0x03, (uint8_t)c, 0x2001, 0x1007, 0, 0);
+      r = bbq_host(&b, 0, f, n, out, sizeof out);
+      assert(r.action == BBQ_REPLY && bbq_rd16(out + 9) == 0x1007 && out[13] == 2);
+      assert(bbq_rd16(out + 16) == 0 && bbq_rd16(out + 18) == 0);
+      assert(out[20] == 0x11 && bbq_rd16(out + 21) == 4 && bbq_rd32(out + 23) == 1);
+      n = qmi_request(f, 0x03, (uint8_t)c, 0x2002, 0x00e2, 0, 0);
+      r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_REPLY && bbq_rd16(out + 9) == 0x00e2 && bbq_rd16(out + 18) == 0);
+      n = qmi_request(f, 0x03, (uint8_t)c, 0x2003, 0x5556, 0, 0);
+      r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_REPLY && bbq_rd16(out + 9) == 0x5556 && bbq_rd16(out + 18) == BBQ_ERR_NOT_SUPPORTED);
+      n = qmi_request(f, 0x03, (uint8_t)c, 0x2004, 0x0024, 0, 0);
+      r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_FORWARD); }
+
+    /* VOICE 0x0020: TLVs 0x60/0x61 are stripped, standard TLVs stay; a request with only 0x60 is dropped */
+    { int c; n = get_client(f, 2, 0x09); r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_REPLY && ctl_error() == 0); c = r.cid;
+      uint8_t only60[4] = { 0x60, 1, 0, 0xaa };
+      uint8_t both[9] = { 0x60, 1, 0, 0xaa, 0x10, 2, 0, 0x12, 0x34 };
+      n = qmi_request(f, 0x09, (uint8_t)c, 0x3001, 0x0020, only60, 4);
+      r = bbq_host(&b, 0, f, n, out, sizeof out);
+      assert(r.action == BBQ_FORWARD && r.rewritten == 1 && r.len == BBQ_SDU_HDR && bbq_rd16(out + BBQ_HDR + 5) == 0);
+      n = qmi_request(f, 0x09, (uint8_t)c, 0x3002, 0x0020, both, 9);
+      r = bbq_host(&b, 0, f, n, out, sizeof out);
+      assert(r.action == BBQ_FORWARD && r.rewritten == 1 && r.len == BBQ_SDU_HDR + 5);   /* only TLV 0x10 stays: 3 header + 2 value */
+      assert(out[BBQ_HDR] == 0 && bbq_rd16(out + BBQ_HDR + 5) == 5 && out[BBQ_HDR + 7] == 0x10 && bbq_rd16(out + BBQ_HDR + 8) == 2);
+      n = qmi_request(f, 0x09, (uint8_t)c, 0x3003, 0x0009, both, 9);   /* other messages: untouched */
+      r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_FORWARD && r.rewritten == 0 && r.len == n - 6); }
+
+    /* WDS: Apple TLVs >= 0x80 from the NX table are stripped, standard TLVs stay */
+    { int c; n = get_client(f, 3, 0x01); r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_REPLY && ctl_error() == 0); c = r.cid;
+      uint8_t tlvs[9] = { 0x90, 1, 0, 0, 0x10, 2, 0, 0x12, 0x34 };
+      n = qmi_request(f, 0x01, (uint8_t)c, 0x3004, 0x004d, tlvs, 9);
+      r = bbq_host(&b, 0, f, n, out, sizeof out);
+      assert(r.action == BBQ_FORWARD && r.rewritten == 1 && r.len == BBQ_SDU_HDR + 5);
+      assert(out[BBQ_HDR + 7] == 0x10 && bbq_rd16(out + BBQ_HDR + 5) == 5); }
+
+    /* UIM 0x006e: recorded for diagnostics, but forwarded to the MPSS, which handles it natively on K90 */
+    { int c; n = get_client(f, 4, 0x0b); r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_REPLY && ctl_error() == 0); c = r.cid;
+      uint8_t map[5] = { 0x01, 2, 0, 0x00, 0x01 };
+      n = qmi_request(f, 0x0b, (uint8_t)c, 0x4001, 0x006e, map, 5);
+      r = bbq_host(&b, 0, f, n, out, sizeof out);
+      assert(r.action == BBQ_FORWARD && r.message == 0x006e && r.rewritten == 0 && r.len == n - BBQ_HDR);
+      assert(b.uim_maps == 1 && b.uim_map_session == 0 && b.uim_map_slot == 1);
+      uint8_t bad[1] = { 0x10 };
+      n = qmi_request(f, 0x0b, (uint8_t)c, 0x4002, 0x006e, bad, 1);
+      r = bbq_host(&b, 0, f, n, out, sizeof out);
+      assert(r.action == BBQ_FORWARD && b.uim_maps == 1 && b.uim_map_rejects == 1); }
+
+    /* MS 0x52 is private: its client gets an id, requests come back as BBQ_PRIVATE, never a modem port */
+    n = get_client(f, 5, 0x52);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.slot >= 0 && ctl_error() == 0 && b.client[r.slot].private_service == 1);
+    n = qmi_request(f, 0x52, (uint8_t)r.cid, 0x5001, 0x0001, 0, 0);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_PRIVATE && r.service == 0x52);
+    (void)sdu; (void)txns; (void)got; (void)t; (void)vlen;
+}
+
 static void test_board(void) {
     uint8_t reg[0x60];
     struct bbb_control c;
@@ -598,6 +673,7 @@ int main(void) {
     test_dpm_diag();
     test_wds_takeover();
     test_wda_set_rewrite();
+    test_apple_messages();
     test_wds_seq();
     test_wds_bind_rebuild();
     test_board();
