@@ -1,0 +1,29 @@
+diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+index 61cd9e7936c6..e7ecf5302fa1 100644
+--- a/pexpert/pexpert/arm64/boot.h
++++ b/pexpert/pexpert/arm64/boot.h
+@@ -44,6 +44,7 @@ typedef struct Boot_Video       Boot_Video;
+  */
+ #define kBootArgsRevision               1
+ #define kBootArgsRevision2              2       /* added boot_args.bootFlags */
++#define kBootArgsRevision3              3       /* appended ExtendedCommandLine */
+ #define kBootArgsVersion1               1
+ #define kBootArgsVersion2               2
+
+@@ -61,8 +62,16 @@ typedef struct boot_args {
+ 	char                    CommandLine[BOOT_LINE_LENGTH];  /* Passed in command line */
+ 	uint64_t                bootFlags;              /* Additional flags specified by the bootloader */
+ 	uint64_t                memSizeActual;          /* Actual size of memory */
++	char                    ExtendedCommandLine[4096];
+ } boot_args;
+
++/* Keep the revision 2 offsets of bootFlags and memSizeActual for resident loaders. */
++static inline char *
++arm_boot_command_line(boot_args *args)
++{
++	return args->Revision == kBootArgsRevision3 ? args->ExtendedCommandLine : args->CommandLine;
++}
++
+ #define SOC_DEVICE_TYPE_BUFFER_SIZE     32
+
+ #define PC_TRACE_BUF_SIZE               1024

@@ -366,8 +366,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint32_t desc_ver;
 	struct payload_info pi;
 
-	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
-		print("no kernel in payload: entering Fastboot debug mode\n");
+	if (!parse_payload(&pi, 1) || pi.kernel == NULL ||
+	    pi.cmdline_bytes > (pi.extended_cmdline ? BOOT_LINE_EXTENDED : BOOT_LINE_LENGTH) - BOOT_LINE_RESERVED) {
+		print("missing kernel or invalid payload command line: entering Fastboot debug mode\n");
 		ui_stage("NO KERNEL - FASTBOOT MODE");
 		if (usb_start()) {
 			usb_command_loop();
@@ -591,7 +592,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* --- boot_args ------------------------------------------------------ */
 	struct boot_args *ba = (struct boot_args *)ba_pa;
 	memset(ba, 0, sizeof(*ba));
-	ba->revision = 2;
+	ba->revision = pi.extended_cmdline ? 3 : 2;
 	ba->version = 2;
 	ba->virtBase = KERNEL_VIRT_BASE;
 	ba->physBase = phys_base;
@@ -630,15 +631,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	for (const char *c = pi.cmdline; *c; c++) {
 		own_serial |= starts_with(c, "serial=");
 	}
+	char *line = pi.extended_cmdline ? ba->extendedCommandLine : ba->commandLine;
+	const uint32_t line_capacity = pi.extended_cmdline ? sizeof(ba->extendedCommandLine) : sizeof(ba->commandLine);
 	const char *base_cmdline = (PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ";
 	uint32_t n = 0;
-	for (const char *c = base_cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-		ba->commandLine[n++] = *c;
+	for (const char *c = base_cmdline; *c && n < line_capacity - 1; c++) {
+		line[n++] = *c;
 	}
 	/* one processor unless the payload asks for more (of two "cpus=" the kernel takes the first) */
 	if (!more_cores) {
-		for (const char *c = "cpus=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = "cpus=1 "; *c && n < line_capacity - 1; c++) {
+			line[n++] = *c;
 		}
 	}
 	/* the root is the first RAM disk unless the payload says otherwise */
@@ -647,13 +650,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		own_root |= (starts_with(c, "rd=") || starts_with(c, "rootdev=")) && (c == pi.cmdline || c[-1] == ' ');
 	}
 	if (rd_size != 0 && !own_root) {
-		for (const char *c = "rootdev=md0 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = "rootdev=md0 "; *c && n < line_capacity - 1; c++) {
+			line[n++] = *c;
 		}
 	}
 	if (wdt_armed) {
-		for (const char *c = "hv_wdt_pet=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = "hv_wdt_pet=1 "; *c && n < line_capacity - 1; c++) {
+			line[n++] = *c;
 		}
 	}
 	if (block_enabled) {
@@ -661,26 +664,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		static const char hex[] = "0123456789abcdef";
 		uint64_t address = (uint64_t)(uintptr_t)&block_shared;
 
-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = prefix; *c && n < line_capacity - 1; c++) {
+			line[n++] = *c;
 		}
-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
-			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+		for (int shift = 60; shift >= 0 && n < line_capacity - 1; shift -= 4) {
+			line[n++] = hex[(address >> shift) & 0xf];
 		}
-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+		if (n < line_capacity - 1) line[n++] = ' ';
 	}
 	if (battery_requested) {
 		static const char prefix[] = "battery_shared_pa=0x";
 		static const char hex[] = "0123456789abcdef";
 		uint64_t address = (uint64_t)(uintptr_t)&charger_shared;
 
-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = prefix; *c && n < line_capacity - 1; c++) {
+			line[n++] = *c;
 		}
-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
-			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+		for (int shift = 60; shift >= 0 && n < line_capacity - 1; shift -= 4) {
+			line[n++] = hex[(address >> shift) & 0xf];
 		}
-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+		if (n < line_capacity - 1) line[n++] = ' ';
 	}
 	if (low_dma_requested && low_dma != 0) {
 		static const char prefix[] = "lowdma=0x";
@@ -688,31 +691,31 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		char size[16];
 		unsigned digits = 0;
 
-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = prefix; *c && n < line_capacity - 1; c++) {
+			line[n++] = *c;
 		}
-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
-			ba->commandLine[n++] = hex[(low_dma >> shift) & 0xf];
+		for (int shift = 60; shift >= 0 && n < line_capacity - 1; shift -= 4) {
+			line[n++] = hex[(low_dma >> shift) & 0xf];
 		}
 		for (uint64_t mb = LOW_DMA_SIZE >> 20; mb != 0; mb /= 10) {
 			size[digits++] = (char)('0' + mb % 10);
 		}
-		for (const char *c = " lowdma_mb="; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = " lowdma_mb="; *c && n < line_capacity - 1; c++) {
+			line[n++] = *c;
 		}
-		while (digits != 0 && n < BOOT_LINE_LENGTH - 1) {
-			ba->commandLine[n++] = size[--digits];
+		while (digits != 0 && n < line_capacity - 1) {
+			line[n++] = size[--digits];
 		}
-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+		if (n < line_capacity - 1) line[n++] = ' ';
 	}
 	const char *dropped = pi.cmdline;
-	for (; *dropped && n < BOOT_LINE_LENGTH - 1; dropped++) {
-		ba->commandLine[n++] = *dropped;
+	for (; *dropped && n < line_capacity - 1; dropped++) {
+		line[n++] = *dropped;
 	}
 	if (*dropped) {
 		/* mkpayload.py refuses a command line this long; one made some other way says so here */
 		print("cmdline: the kernel takes %d bytes; dropped the rest of the payload's: %s\n",
-		    (uint64_t)(BOOT_LINE_LENGTH - 1), dropped);
+		    (uint64_t)(line_capacity - 1), dropped);
 	}
 	if (usb_run_requested) {
 		int own_autounlock = 0;
@@ -720,8 +723,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			own_autounlock |= starts_with(c, "autounlock=") && (c == pi.cmdline || c[-1] == ' ');
 		}
 		if (!own_autounlock) {
-			for (const char *c = " autounlock=1"; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-				ba->commandLine[n++] = *c;
+			for (const char *c = " autounlock=1"; *c && n < line_capacity - 1; c++) {
+				line[n++] = *c;
 			}
 		}
 	}
@@ -1007,7 +1010,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
 	print("device tree %x len %x, boot_args %x, top %x\n", dt_pa, (uint64_t)dt_len, ba_pa, top);
-	print("cmdline: %s\n", ba->commandLine);
+	print("cmdline: %s\n", line);
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}

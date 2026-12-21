@@ -17,7 +17,7 @@ struct kernel_live { unsigned stop; };
 static struct kernel_live live = { 17 };
 static const struct kernel_live *running_live;
 static int kernel_resources_held, firmware_fault, held_irq_masked;
-static int usb_menu_interrupted, boot_fallback_active, boot_menu_active;
+static int usb_menu_interrupted, boot_fallback_active, boot_fallback_stay, boot_menu_active;
 static uint64_t host_last_cmd;
 static char last_result[64];
 static char displayed[64];

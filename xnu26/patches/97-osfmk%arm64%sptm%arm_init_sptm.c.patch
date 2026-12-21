@@ -1,0 +1,13 @@
+diff --git a/osfmk/arm64/sptm/arm_init_sptm.c b/osfmk/arm64/sptm/arm_init_sptm.c
+index 2c8dc4cea33b..9c45e9ca6656 100644
+--- a/osfmk/arm64/sptm/arm_init_sptm.c
++++ b/osfmk/arm64/sptm/arm_init_sptm.c
+@@ -384,7 +384,7 @@ void arm_static_if_init(boot_args *args);
+ MARK_AS_FIXUP_TEXT void
+ arm_static_if_init(boot_args *args)
+ {
+-	static_if_init(args->CommandLine);
++	static_if_init(arm_boot_command_line(args));
+ }
+
+ void

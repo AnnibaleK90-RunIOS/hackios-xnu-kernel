@@ -153,6 +153,7 @@ int main(void)
     clean();
     free_size = 0x240000000ULL;
     CK(choose_window(&request) && win_size == free_size && allocations == 1);
+    clean(); fb_command("getvar:boot-line-length"); CK(!strcmp(answer, "OKAY4096") && allocations == 0);
     clean(); fb_command("getvar:ramdisk-protocol"); CK(!strcmp(answer, "OKAY1") && allocations == 0);
     fb_command("oem ramdisk begin 4000000 2c0000000");
     CK(!strcmp(answer, "OKAY") && win_size == 0x2c0000000ULL && allocations == 1);

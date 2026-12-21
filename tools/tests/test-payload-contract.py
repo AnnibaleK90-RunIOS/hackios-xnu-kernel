@@ -3,7 +3,7 @@
 
 The contract constants, the two structs, parse_number/str_eq/starts_with, the whole
 parse_payload block and the `download:` branch are extracted verbatim from
-xnuloader/loader.c and compiled against a 56 MiB RAM array standing in for the
+xnuloader/loader.c and compiled against a 129 MiB RAM array standing in for the
 payload region: declared-size bound C, per-entry bounds, NUL rules, the
 actual-received-bytes gate that keeps a short or cancelled download from leaving a
 consumable-looking header, the pre-clear of the header when a new normal download
@@ -20,9 +20,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 LOADER = os.path.join(ROOT, "xnuloader", "loader.c")
 BUILD = os.environ.get("TMPDIR", "/tmp")
 
-B = 0xF0000000
-R = 0x03800000
-C = 0x03700000
+B = 0xEB700000
+R = 0x08100000
+C = 0x08000000
 PANIC_BASE = 0xF3700000
 PANIC_SIZE = 0x80000
 
@@ -93,7 +93,7 @@ def main():
 #include <stdlib.h>
 #include <string.h>
 #define print(...) printf(__VA_ARGS__)
-static uint8_t ram[0x03800000];   /* the reserved region, addressed like the loader does */
+static uint8_t ram[0x08100000];   /* the reserved region, addressed like the loader does */
 #define PAYLOAD_BASE ((uint64_t)(uintptr_t)ram)
 """ + macros + """
 static char last_reply[96];
@@ -170,7 +170,7 @@ static int scen(void)
     img_no = [0]
 
     def image_decl(tag, image):
-        """Small images: an initializer list. Large ones (the 55 MiB container probes): a BSS
+        """Small images: an initializer list. Large ones (the 128 MiB container probes): a BSS
         array built at run time from runs -- the same exact bytes and boundary touches,
         minutes of compiler work on decimal initializer lists dropped."""
         if len(image) <= 4096:
@@ -214,6 +214,14 @@ static int scen(void)
     image = b"XNUP" + (len(body)).to_bytes(4, "little") + body
     scenario_c("parse_valid", image, 0, 1, """		ck(pi.kernel == ram + 8 + 24 && pi.cmdline && pi.cmdline[0] == 'x', "parse_valid_fields");
 """)
+    ext = entry(b"kernel4k", b"K") + entry(b"cmdline", b"x" * 3921 + b"\0")
+    for label, content, valid in (("parse_extended", ext, 1),
+                                  ("mixed_kernel_names", ext + entry(b"kernel", b"K"), 0),
+                                  ("duplicate_cmdline", ext + entry(b"cmdline", b"b\0"), 0),
+                                  ("interior_nul", entry(b"cmdline", b"x\0y\0"), 0)):
+        raw = content + TERM
+        scenario_c(label, b"XNUP" + len(raw).to_bytes(4, "little") + raw, 0, valid,
+                   '        ck(pi.extended_cmdline && pi.cmdline_bytes == 3922, "extended_fields");\n' if valid else '')
     # exact container bound: two padded entries plus the terminator land the last byte on C
     y, x = 0x1000, C - 80 - 0x1000
     assert x % 16 == 0 and x > 0
@@ -309,7 +317,7 @@ static int scen(void)
 		/* bad size refuses without touching the resident container */
 		memcpy(ram, imdl, sizeof(imdl));
 		payload_bytes = total;
-		snprintf(cmd, sizeof(cmd), "download:%x", 0x03700001);
+		snprintf(cmd, sizeof(cmd), "download:%x", 0x08000001);
 		set_download(imdl, 0, 0);
 		h_download(cmd);
 		ck(str_eq(last_reply, "FAIL bad size") && payload_bytes == total && parse_payload(&pi, 0) == 1,
@@ -382,7 +390,7 @@ main(void)
             ("pad_unaligned", "uint64_t pad = ((uint64_t)e->size + 15) & ~15ull;",
              "uint64_t pad = (uint64_t)e->size;"),
             ("name_nul_dropped", "|| !nul_within(e->name, sizeof(e->name))", ""),
-            ("text_nul_dropped", "\t\t\tif (!nul_within(text, e->size)) {\n\t\t\t\tbad = 1;\n\t\t\t\tbreak;\n\t\t\t}\n", ""),
+            ("text_nul_dropped", " || text[e->size - 1]", ""),
             ("postclear_dropped", "\t\t\t\t\tph->magic = 0;\n\t\t\t\t\tph->size = 0;\n", ""),
             ("term_end_dropped", "ended = p + sizeof(*e) == pend;", "ended = 1;"),
             ("term_zero_dropped", "\t\t\t\tif (raw[z] != 0) {\n\t\t\t\t\tended = 0;\n\t\t\t\t}\n", ""),
