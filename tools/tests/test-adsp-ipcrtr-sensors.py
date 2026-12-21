@@ -192,6 +192,7 @@ static int sysctl_io_number(struct sysctl_req *req, int old, size_t size, int *o
 }
 __SYSCTL_ALS__
 static uint32_t gyro_diag_enabled;
+static uint32_t mag_diag_enabled;
 __SSC_INC__
 
 static void replace_service_during_send(void)
@@ -204,6 +205,12 @@ static uint32_t accel_diag_enabled;
 static int mock_euid;
 static int kauth_cred_get(void) { return mock_euid; }
 static int suser(int uid, void *ignored) { (void)ignored; return uid != 0 ? EPERM : 0; }
+static int annibale_spu_set_virtual_id(uint64_t value) { (void)value; return 0; }
+static int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length)
+{
+    (void)registry_id; (void)data; (void)length;
+    return 0;
+}
 
 static int accel_ioctl(unsigned long cmd, void *data)
 {
@@ -529,6 +536,36 @@ int main(void) {
         assert(ssc_accel.sample.sequence == 1);
         assert(before.sensor_xyz_milli[0] == 0 && before.sensor_xyz_milli[1] == -9806 && before.sensor_xyz_milli[2] == 500);
         assert(ssc_motion_snapshot(&ssc_accel, &after, false) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
+    }
+    {
+        const uint64_t mag_lo = 0x4142434445464748ULL, mag_hi = 0x5152535455565758ULL;
+        uint8_t sb[24]; struct pb_writer sw = { sb, sizeof(sb), 0, false };
+        pb_put_fixed64(&sw, 1u, mag_lo); pb_put_fixed64(&sw, 2u, mag_hi);
+        struct pb_writer ew = { ep, sizeof(ep), 0, false };
+        pb_put_len_delim(&ew, 1u, "mag", 3u);
+        pb_put_len_delim(&ew, 2u, sb, sw.pos);
+        uint32_t tx_before = g_qrtr_tx_count;
+        mag_diag_enabled = 1;
+        size_t plen = build_event_msg(pb, sizeof(pb), SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH,
+            SNS_SUID_MSGID_EVENT, ep, ew.pos);
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, build_qmi_ind(qmi, pb, plen));
+        assert(ssc_mag.suid.valid && ssc_mag.suid.low == mag_lo && ssc_mag.suid.high == mag_hi);
+        sensors_ssc_tick();
+        assert(g_qrtr_tx_count == tx_before + 1u);
+        uint32_t vals[3] = { 0x41200000u, 0xc1200000u, 0x00000000u };
+        struct pb_writer sample_writer = { ep, sizeof(ep), 0, false };
+        pb_put_len_delim(&sample_writer, 1u, vals, sizeof(vals));
+        pb_put_tag(&sample_writer, 2u, 0u); pb_put_varint(&sample_writer, 3u);
+        plen = build_event_msg(pb, sizeof(pb), mag_lo, mag_hi, SNS_STD_SENSOR_MSGID_EVENT,
+            ep, sample_writer.pos);
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, build_qmi_ind(qmi, pb, plen));
+        assert(ssc_mag.sample.sequence == 1u && ssc_mag.sample.sensor_xyz_milli[0] == 10000 &&
+            ssc_mag.sample.sensor_xyz_milli[1] == -10000 && ssc_mag.sample.sensor_xyz_milli[2] == 0);
+        mag_diag_enabled = 1;
+        struct annibale_motion_snapshot_v2 mag_snapshot;
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_MAG_V2, &mag_snapshot) == 0);
+        assert(mag_snapshot.sample.sequence == 1u);
+        mag_diag_enabled = 0;
     }
     {
         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);

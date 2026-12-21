@@ -34,6 +34,7 @@ extern void annibale_ipa_init(void);
 extern void annibale_modem_init(void);
 /* iokit/Kernel/AnnibaleSMC.cpp: the AppleSMC-class stub iOS services match on */
 extern bool AnnibaleSMCStart(void);                            /* iokit/Kernel/AnnibaleSMC.cpp */
+extern bool AnnibaleSPUStart(void);                            /* iokit/Kernel/AnnibaleSPU.cpp */
 extern bool AnnibaleBatteryStart(void);                        /* iokit/Kernel/AnnibaleBattery.cpp */
 
 #define ARB_CORE_PHYS           0x0c400000UL
@@ -1211,6 +1212,7 @@ annibale_battery_init(void)
 	/* batteryintelligenced aborts without an AppleSMC service to enumerate keys from, and again
 	 * when its first XPC activity finds no IOPMPowerSource (readings start seconds later) */
 	if (!AnnibaleSMCStart()) { printf("battery: the AppleSMC stub failed to register\n"); }
+	if (!AnnibaleSPUStart()) { printf("battery: the AppleSPUHIDDevice provider failed to register\n"); }
 	if (!AnnibaleBatteryStart()) { printf("battery: the power source service failed to register\n"); }
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) { return; }
 	battery_trace_boot();

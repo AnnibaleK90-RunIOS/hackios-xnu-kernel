@@ -20,6 +20,7 @@ index c72c690d7c74..b91083851d1b 100644
 +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
 +iokit/Kernel/AnnibaleNVRAM.cpp			optional iokitcpp
 +iokit/Kernel/AnnibaleSMC.cpp				optional iokitcpp
++iokit/Kernel/AnnibaleSPU.cpp				optional iokitcpp
 +iokit/Kernel/AnnibaleBaseband.cpp			optional iokitcpp
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  

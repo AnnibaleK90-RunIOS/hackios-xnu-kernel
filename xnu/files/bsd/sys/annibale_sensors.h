@@ -74,6 +74,7 @@ struct annibale_accel_snapshot_v1 {
 
 typedef struct annibale_accel_snapshot_v1 annibale_motion_snapshot_v1;
 #define ANNIBALE_SENSORS_GET_GYRO_V1     _IOR('S', 5, annibale_motion_snapshot_v1)
+#define ANNIBALE_SENSORS_GET_MAG_V1      _IOR('S', 7, annibale_motion_snapshot_v1)
 
 /* Per-channel AP receive times are zero until that channel has a valid sample. */
 struct annibale_environment_snapshot_v1 {
@@ -114,6 +115,19 @@ struct annibale_motion_snapshot_v2 {
 #define ANNIBALE_MOTION_HAS_SSC_TICKS  (1ULL << 0)
 #define ANNIBALE_SENSORS_GET_ACCEL_V2  _IOR('S', 4, struct annibale_motion_snapshot_v2)
 #define ANNIBALE_SENSORS_GET_GYRO_V2   _IOR('S', 5, struct annibale_motion_snapshot_v2)
+#define ANNIBALE_SENSORS_GET_MAG_V2    _IOR('S', 8, struct annibale_motion_snapshot_v2)
+
+/* The userland HID event system gives each virtual service a registry ID.
+ * CLSPUHIDDriverInterface resolves that ID through IORegistryEntryIDMatching. */
+#define ANNIBALE_SENSORS_SET_SPU_ID    _IOW('S', 10, uint64_t)
+
+/* Serialized IOHIDEvent for the FastPath user client of a virtual SPU service. */
+struct annibale_spu_event {
+	uint64_t registry_id;
+	uint32_t length;
+	uint8_t data[256];
+};
+#define ANNIBALE_SENSORS_SPU_EVENT     _IOW('S', 11, struct annibale_spu_event)
 
 #ifdef KERNEL
 #ifdef __cplusplus
@@ -123,6 +137,8 @@ void annibale_sensors_init(void);
 void annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
     uint32_t prox_raw, uint8_t prox_near, uint8_t source_flags);
 int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at);
+int annibale_sensors_mag_xyz(int32_t xyz[3], uint64_t * received_at);
+int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
 #ifdef __cplusplus
 }
 #endif
