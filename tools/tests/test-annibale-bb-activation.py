@@ -37,12 +37,12 @@ int main(void) {
     /* the default: the five iPadOS 17 TLVs, no result, never the card even when known */
     n = bba_activation(t, sizeof(t), 0, NULL, NULL, NULL, NULL);
     assert(n == 20 && bbq_tlv(t, n, 0x52, &(uint32_t){0}) == NULL && bbq_tlv(t, n, 0x51, &(uint32_t){0}) == NULL);
-    assert(value(t, n, 0x01, 1)[0] == 0 && value(t, n, 0x50, 1)[0] == 2 && value(t, n, 0x57, 1)[0] == 1);
+    assert(value(t, n, 0x01, 1)[0] == 0 && value(t, n, 0x50, 1)[0] == 3 && value(t, n, 0x57, 1)[0] == 1);
 
     /* extended, without any card: activated, provisioned, result 0, both slots accepted, no slot 2 provisioned TLV yet */
     n = bba_activation(t, sizeof(t), 1, NULL, NULL, NULL, NULL);
     assert(n == 24);
-    assert(value(t, n, 0x01, 1)[0] == 0 && value(t, n, 0x4f, 1)[0] == 2 && value(t, n, 0x50, 1)[0] == 2);
+    assert(value(t, n, 0x01, 1)[0] == 0 && value(t, n, 0x4f, 1)[0] == 2 && value(t, n, 0x50, 1)[0] == 3);
     assert(value(t, n, 0x52, 1)[0] == 0 && value(t, n, 0x56, 1)[0] == 1 && value(t, n, 0x57, 1)[0] == 1);
     assert(bbq_tlv(t, n, 0x42, &(uint32_t){0}) == NULL && bbq_tlv(t, n, 0x51, &(uint32_t){0}) == NULL);
     assert(bba_activation(small, sizeof(small), 1, NULL, NULL, NULL, NULL) == 0);
@@ -68,6 +68,7 @@ int main(void) {
     n = bba_activation(t, sizeof(t), 0, iccid, imsi, iccid2, imsi2);
     assert(n == 20 && bbq_tlv(t, n, 0x42, &(uint32_t){0}) == NULL && bbq_tlv(t, n, 0x46, &(uint32_t){0}) == NULL);
     n = bba_activation(t, sizeof(t), 1, iccid, imsi, NULL, NULL);
+    assert(value(t, n, 0x50, 1)[0] == 3);
     assert(n == 48 && bbq_tlv(t, n, 0x51, &(uint32_t){0}) == NULL && bbq_tlv(t, n, 0x46, &(uint32_t){0}) == NULL);
     assert(memcmp(value(t, n, 0x42, 10), iccid, 10) == 0 && memcmp(value(t, n, 0x43, 8), imsi, 8) == 0);
     n = bba_activation(t, sizeof(t), 1, NULL, imsi, NULL, imsi2);
@@ -77,13 +78,14 @@ int main(void) {
     n = bba_activation(t, sizeof(t), 1, iccid, imsi, iccid2, imsi2);
     assert(n == BBA_ACTIVATION_MAX);
     assert(memcmp(value(t, n, 0x42, 10), iccid, 10) == 0 && memcmp(value(t, n, 0x43, 8), imsi, 8) == 0);
-    assert(value(t, n, 0x51, 1)[0] == 2);
+    assert(value(t, n, 0x4f, 1)[0] == 2);
+    assert(value(t, n, 0x50, 1)[0] == 3 && value(t, n, 0x51, 1)[0] == 3);
     assert(memcmp(value(t, n, 0x46, 10), iccid2, 10) == 0 && memcmp(value(t, n, 0x47, 8), imsi2, 8) == 0);
 
     /* slot 2 only: emits 0x51/0x46/0x47 without 0x42/0x43 */
     n = bba_activation(t, sizeof(t), 1, NULL, NULL, iccid2, NULL);
     assert(n == 24 + 4 + 13 && bbq_tlv(t, n, 0x42, &(uint32_t){0}) == NULL && bbq_tlv(t, n, 0x47, &(uint32_t){0}) == NULL);
-    assert(value(t, n, 0x51, 1)[0] == 2 && memcmp(value(t, n, 0x46, 10), iccid2, 10) == 0);
+    assert(value(t, n, 0x51, 1)[0] == 3 && memcmp(value(t, n, 0x46, 10), iccid2, 10) == 0);
 
     /* ChipInfo: {chip id, serial} and the serial again as 64 bits */
     n = bba_chip_info(t, sizeof(t), 1, 0x001f30e1u, 0x4b393030u);

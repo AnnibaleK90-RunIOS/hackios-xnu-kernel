@@ -1,0 +1,18 @@
+diff --git a/iokit/IOKit/IORegistryEntry.h b/iokit/IOKit/IORegistryEntry.h
+index 7d73f29..c399bd0 100644
+--- a/iokit/IOKit/IORegistryEntry.h
++++ b/iokit/IOKit/IORegistryEntry.h
+@@ -965,4 +965,13 @@ public:
+ 	uint64_t getRegistryEntryID( void );
+
++/*! @function setRegistryEntryID
++ *   @abstract Replaces the registry ID of an entry.
++ *   @discussion The userland HID event system assigns its own ID to a virtual
++ *   service. A provider that stands behind that service must answer the same
++ *   ID so IORegistryEntryIDMatching finds it. The value is only valid until
++ *   reboot, like the ID assigned at attach. */
++
++	void setRegistryEntryID( uint64_t id );
++
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ /* * * * * * * * * * * * internals * * * * * * * * * * * */

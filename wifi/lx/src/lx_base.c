@@ -964,6 +964,20 @@ static struct {
 } bounces[BOUNCES];
 static volatile unsigned bounced;		/* (how many are out: most unmaps are the pool's own buffers) */
 
+/* RX posts replacements before releasing its batch. Leave another batch for the copy engines
+ * and management traffic. Only the single bulk TX producer waits, never the completion thread. */
+#define TX_RESERVE (2 * LX_DATA_BUDGET)
+static const void *tx_waiting;
+
+static void
+pool_release_locked(uint32_t slot)
+{
+	pool.free_slots[pool.free_count++] = slot;
+	if (tx_waiting != NULL && pool.free_count == TX_RESERVE + 1) {
+		lx_os_wakeup(tx_waiting);
+	}
+}
+
 dma_addr_t
 lkpi_dma_map_single(struct device *dev, void *memory, size_t length, enum dma_data_direction direction, unsigned long attributes)
 {
@@ -1004,7 +1018,7 @@ lkpi_dma_unmap(struct device *dev, dma_addr_t address, size_t length, enum dma_d
 			if (direction != DMA_TO_DEVICE) {
 				memcpy(bounces[i].memory, copy, bounces[i].length);
 			}
-			pool.free_slots[pool.free_count++] = bounces[i].slot;
+			pool_release_locked(bounces[i].slot);
 			bounces[i].memory = NULL;
 			bounced--;
 			break;
@@ -1019,6 +1033,22 @@ linuxkpi_dma_sync(struct device *dev, dma_addr_t address, size_t length, bus_dma
 }
 
 /* ---- socket buffers --------------------------------------------------------------------------- */
+
+bool
+lx_tx_ready(const volatile bool *joined)
+{
+	bool ready;
+
+	lx_os_lock();
+	while (*joined && pool.free_count <= TX_RESERVE) {
+		tx_waiting = (const void *)joined;
+		lx_os_sleep(tx_waiting, 0);
+		tx_waiting = NULL;
+	}
+	ready = *joined;
+	lx_os_unlock();
+	return (ready);
+}
 
 /* The buffer's description and what LinuxKPI keeps behind it come from kmalloc(); its data is a slot of the pool. */
 struct sk_buff *
@@ -1066,7 +1096,7 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 	}
 	if (in_pool(skb->head, 1) && skb->head >= pool.memory + POOL_RINGS) {
 		lx_os_lock();
-		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT);
+		pool_release_locked((uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT));
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);

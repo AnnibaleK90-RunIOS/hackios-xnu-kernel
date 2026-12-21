@@ -13,8 +13,8 @@
  *   - TLV 0x01: one byte of bsp::ActivationState, 0 kActivated. Any value but kActivated or kReady makes CommCenter drop the whole
  *     indication ("Activation state is not ready").
  *   - TLV 0x4f: service provisioned state; 2 is kProvisioned, as on iPadOS 17.
- *   - TLV 0x50: slot one's card provisioned state; 2 is kCardProvisionedStateProvisioned, as on iPadOS 17 (CommCenter logs
- *     "Received card provisioning status: kCardProvisionedStateProvisioned" for it).
+ *   - TLVs 0x50 and 0x51: 23G90 MCommandDrivers maps wire value 3 to 2. CommCenter then maps 2 to
+ *     kCardProvisionedStateProvisioned. Wire value 2 instead reaches kCardProvisionedStateProvisioningFailed.
  *   - TLV 0x52: the activation result, one byte (0x23e29d960); CommCenter takes 0 or 2 and logs "Baseband activation result is
  *     unexpected!" for anything else. 0 is sent.
  *   - TLV 0x56, 0x57: slot one and two accepted by the SIM lock, one byte, nonzero true.
@@ -62,7 +62,7 @@ bba_tlv(uint8_t *out, uint32_t room, uint8_t type, const uint8_t *value, uint32_
 
 /*
  * The TLVs of the activation indication. Without `extended`, the five iPadOS 17 ones (TLV 0x01, 0x4f, 0x50, 0x56, 0x57); with
- * it, the activation result (0x52) too, slot one's ICCID/IMSI (0x42/0x43) when known, and slot two's provisioned state (0x51=2)
+ * it, the activation result (0x52) too, slot one's ICCID/IMSI (0x42/0x43) when known, and slot two's provisioned state (0x51)
  * with its ICCID/IMSI (0x46/0x47, 23G90 libCommCenterMCommandDrivers.dylib 0x23e29db40/0x23e29db68/0x23e29dcac) when slot two's
  * ICCID is known. 0 if `room` is short.
  */
@@ -70,8 +70,11 @@ static inline uint32_t
 bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid, const uint8_t *imsi,
     const uint8_t *iccid2, const uint8_t *imsi2)
 {
-	static const uint8_t one[][2] = { { 0x01, 0 }, { 0x4f, 2 }, { 0x50, 2 }, { 0x56, 1 }, { 0x57, 1 }, { 0x52, 0 } };
-	static const uint8_t slot2_prov = 2;
+	enum { CARD_PROVISIONED = 3 };
+	static const uint8_t one[][2] = {
+		{ 0x01, 0 }, { 0x4f, 2 }, { 0x50, CARD_PROVISIONED }, { 0x56, 1 }, { 0x57, 1 }, { 0x52, 0 }
+	};
+	static const uint8_t slot2_prov = CARD_PROVISIONED;
 	uint32_t w = 0;
 
 	if (room < BBA_ACTIVATION_MAX) {

@@ -1,0 +1,17 @@
+diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
+index 1d6b3aa..0478cb4 100644
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -2155,4 +2155,12 @@ IORegistryEntry::getRegistryEntryID( void )
+ }
+
++void
++IORegistryEntry::setRegistryEntryID( uint64_t id )
++{
++	if (reserved && id != 0) {
++		reserved->fRegistryEntryID = id;
++	}
++}
++
+ bool
+ IORegistryEntry::attachToChild( IORegistryEntry * child,

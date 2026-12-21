@@ -1,0 +1,60 @@
+--- a/dp.h
++++ b/dp.h
+@@ -49,6 +49,7 @@
+ 
+ struct dp_rxdma_ring {
+ 	struct dp_srng refill_buf_ring;
++	int refill_pending; /* outstanding replacements, protected by srng->lock */
+ 	int bufs_max;
+ };
+ 
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -75,6 +75,7 @@
+ 	struct sk_buff *skb;
+ 	int num_free;
+ 	int num_remain;
++	int pending;
+ 	u32 cookie;
+ 	dma_addr_t paddr;
+ 	struct ath12k_rx_desc_info *rx_desc;
+@@ -89,8 +90,20 @@
+ 	ath12k_hal_srng_access_begin(ab, srng);
+ 
+ 	num_free = ath12k_hal_srng_src_num_free(ab, srng, true);
+-	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
+-		req_entries = num_free;
++	/* Firmware may consume entries into its own MAC rings immediately.
++	 * Only replace buffers actually returned, including prior shortfalls.
++	 * A retry supplies an empty list and a bounded allocation budget.
++	 */
++	pending = rx_ring->refill_pending;
++	if (!list_empty(used_list)) {
++		pending += req_entries;
++	} else if (!req_entries) {
++		if (num_free > (rx_ring->bufs_max * 3) / 4)
++			pending = max(pending, num_free);
++		req_entries = pending;
++	} else {
++		req_entries = min(req_entries, pending);
++	}
+ 
+ 	req_entries = min(num_free, req_entries);
+ 	num_remain = req_entries;
+@@ -157,6 +170,7 @@
+ fail_free_skb:
+ 	dev_kfree_skb_any(skb);
+ out:
++	WRITE_ONCE(rx_ring->refill_pending, pending - (req_entries - num_remain));
+ 	ath12k_hal_srng_access_end(ab, srng);
+ 
+ 	if (!list_empty(used_list))
+@@ -233,7 +247,8 @@
+ {
+ 	LIST_HEAD(list);
+ 
++	rx_ring->refill_pending = 0;
+ 	rx_ring->bufs_max = rx_ring->refill_buf_ring.size /
+ 			ath12k_hal_srng_get_entrysize(ab, HAL_RXDMA_BUF);
+ 
+ 	ath12k_dp_rx_bufs_replenish(ath12k_ab_to_dp(ab), rx_ring, &list, 0);

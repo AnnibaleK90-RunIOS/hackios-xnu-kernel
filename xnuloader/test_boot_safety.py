@@ -409,7 +409,7 @@ class TestStandalonePackager(unittest.TestCase):
             # the rest of the release comes from the kernel's defaults, never from both places
             defaults = module.kernel_boot_defaults().decode().split()
             for expected in ('touchscreen=2', 'buttons=1', 'metal=1', 'cpufreq=1', 'wifi_mlo=1',
-                             'wifi_station=1', 'bt=4', 'ufs_native_auto_hibern8=2'):
+                             'wifi_station=1', 'wifi_ba=1', 'bt=4', 'ufs_native_auto_hibern8=2'):
                 self.assertIn(expected, defaults)
             self.assertFalse({a.split('=', 1)[0] for a in args} & {a.split('=', 1)[0] for a in defaults})
 

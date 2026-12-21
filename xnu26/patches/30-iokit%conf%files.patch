@@ -1,8 +1,8 @@
 diff --git a/iokit/conf/files b/iokit/conf/files
-index c72c690d7c74..b91083851d1b 100644
+index c72c690d7c74..988b5f4789cf 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,12 +80,28 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,12 +80,29 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
