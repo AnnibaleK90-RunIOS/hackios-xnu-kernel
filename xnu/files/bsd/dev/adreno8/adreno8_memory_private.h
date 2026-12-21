@@ -46,6 +46,8 @@ bool adreno8_gpu_memory_enable(void);
 bool adreno8_gpu_memory_verify(void);
 bool adreno8_gpu_memory_ready(void);
 bool adreno8_gpu_faulted(void);
+bool adreno8_gpu_software_failed(void);
+uint32_t adreno8_gpu_hardware_faults(void);
 bool adreno8_memory_retained(void);
 void adreno8_memory_set_recover_armed(bool armed);
 bool adreno8_memory_reset_for_recovery(void);

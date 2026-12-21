@@ -52,6 +52,7 @@ driver, replaced = re.subn(
 assert replaced == 1
 setup = fixture["tests"].split("int main(void) {")[0]
 tests = r'''
+void adreno8_bo_describe_owner(const char *what, uint64_t address) { (void)what; (void)address; }
 static void reset_memory(void) {
     reset(&adreno8_gmu_space, false);
     memset(&adreno8_gpu_space, 0, sizeof(adreno8_gpu_space));

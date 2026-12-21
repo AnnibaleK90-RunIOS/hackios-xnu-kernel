@@ -101,11 +101,17 @@ static uint64_t thread_tid(void *) { return 1; }
 #define GPU_IMPORT_NOTICE_US 2000
 static void gpuNoteSubmit(pid_t) {}
 
+static task_t last_task;
+static unsigned last_options;
+static bool fail_allocation;
+static IOReturn prepare_answer, ownership_answer;
+static bool protect_inout;
 class IOMemoryDescriptor {
 public:
     unsigned refs = 1;
     bool freed = false;
     bool unmapped = false, wired = true;    /* unmapped: no kernel address; wired: prepared */
+    bool prepare_fail = false;
     uint64_t size, segment_limit = UINT64_MAX;
     uint64_t phys_base;                     /* where its pages are, contiguous, apart from every other descriptor's */
     uint8_t *bytes;
@@ -124,9 +130,13 @@ public:
         if (--refs == 0) { freed = true; if (parent) parent->release(); }
     }
     uint64_t getLength() const { assert(!freed); return size; }
-    /* memoryBuffer() wires program memory only with gpu_coherent=1, which no case sets */
-    static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, int, task_t) { abort(); }
-    IOReturn prepare() { abort(); }
+    static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t n, int direction, task_t) {
+        auto *m = new IOMemoryDescriptor(n);
+        m->wired = false;
+        if (direction == kIODirectionInOut && protect_inout) m->prepare_fail = true;
+        return m;
+    }
+    IOReturn prepare() { assert(!freed); if (prepare_fail) return KERN_PROTECTION_FAILURE; wired = true; return kIOReturnSuccess; }
     void *getBytesNoCopy() { assert(!freed && !unmapped); return bytes; }
     addr64_t getPhysicalSegment(uint64_t from, IOByteCount *length, int) {
         assert(!freed && wired && from < size);
@@ -136,10 +146,6 @@ public:
 };
 std::vector<IOMemoryDescriptor *> IOMemoryDescriptor::allocated;
 uint64_t IOMemoryDescriptor::next_phys = 0x100000000ull;
-static task_t last_task;
-static unsigned last_options;
-static bool fail_allocation;
-static IOReturn prepare_answer, ownership_answer;
 class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
 public:
     using IOMemoryDescriptor::IOMemoryDescriptor;
@@ -337,6 +343,7 @@ static void reset() {
     IOBufferMemoryDescriptor::next_segment_limit = UINT64_MAX; IOMemoryDescriptor::next_phys = 0x100000000ull;
     last_task = nullptr; last_options = 0; fail_allocation = false;
     prepare_answer = ownership_answer = kIOReturnSuccess;
+    protect_inout = false;
     surface_lookup = nullptr; memset(&gGPUStat, 0, sizeof(gGPUStat));
     space_used = 0; space_limit = UINT64_MAX; memset(gGPUClients, 0, sizeof(gGPUClients));
 }
@@ -538,7 +545,7 @@ static void display() {
 
     reset();
     auto *m = new IOMemoryDescriptor(2 * PAGE_SIZE);
-    MiniIOSurface s2{}; s2.memory = m; s2.kbase = m->bytes;
+    MiniIOSurface s2{}; s2.memory = m; s2.kbase = m->bytes; s2.kpixels = m->bytes + PAGE_SIZE;
     s2.info.allocSize = PAGE_SIZE; s2.drawn = 7;
     assert(MiniIOSurfaceDrawn(&s2, 0) && flush_calls == 1);
     assert(last_flush_ptr == m->bytes + PAGE_SIZE && last_flush_size == PAGE_SIZE);
@@ -1034,10 +1041,15 @@ int main() {
     out_of_lock_teardown(); keep_evict_bounded(); surface_fail_retain_not_pooled(); full_fleft_reap_before_wait();
     cross_slot_last_use_and_stall(); g11_long_submission_progress(); protect_huge_from_bytecap_evict(); reclaim_space();
     unmapped_buffers(); user_mapping(); reuse_zeroed(); cache_maintenance();
+    host_memory_import(); surface_mapped_and_track();
     reset();
-    printf("AnnibaleGPU production lifecycle: 46 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
+    printf("AnnibaleGPU production lifecycle: 48 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
 }
 '''
+
+
+CASES = CASES.replace("\nint main() {",
+    "\n" + (ROOT / "tools/tests/annibale-gpu-nx-cases.inc").read_text() + "\nint main() {")
 
 
 def unit(source, memory):

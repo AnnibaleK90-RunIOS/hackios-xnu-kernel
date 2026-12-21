@@ -486,6 +486,11 @@ static MiniIOSurface *gSurfaceTable[MINISURF_TABLE_SIZE] = {NULL};
 '''
 
 ALLOC_MAIN = r'''
+static size_t surface_memory_bytes(uint64_t alloc, uint32_t bpr)
+{
+    return (size_t) PAGE_SIZE + ((size_t) alloc + 4ull * bpr + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE + PAGE_SIZE;
+}
+
 int main(void)
 {
     // Case 1: Non-wrapped surface, alloc > alignUp(needed, PAGE_SIZE)
@@ -503,7 +508,7 @@ int main(void)
         MiniIOSurface *s = surfaceCreate(props, &err);
         assert(s != NULL && err == kIOReturnSuccess);
         assert(s->info.allocSize == 12763136);
-        assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 12763136);
+        assert(lastSurfaceMemoryAlloc == surface_memory_bytes(12763136, 4864));
         s->release();
         props->release();
     }
@@ -519,7 +524,7 @@ int main(void)
         MiniIOSurface *s = surfaceCreate(props, &err);
         assert(s != NULL && err == kIOReturnSuccess);
         assert(s->info.allocSize == 12763136);
-        assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 12763136);
+        assert(lastSurfaceMemoryAlloc == surface_memory_bytes(12763136, 4864));
         s->release();
         props->release();
     }
@@ -536,7 +541,7 @@ int main(void)
         MiniIOSurface *s = surfaceCreate(props, &err);
         assert(s != NULL && err == kIOReturnSuccess);
         assert(s->info.allocSize == 12760000);
-        assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 12763136);
+        assert(lastSurfaceMemoryAlloc == surface_memory_bytes(12760000, 4864));
         s->release();
         props->release();
     }
@@ -551,7 +556,7 @@ int main(void)
         MiniIOSurface *s = surfaceCreate(props, &err);
         assert(s != NULL && err == kIOReturnSuccess);
         assert(s->info.allocSize == 12753408);
-        assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 12763136);
+        assert(lastSurfaceMemoryAlloc == surface_memory_bytes(12753408, 4864));
         s->release();
         props->release();
     }
@@ -605,7 +610,7 @@ int main(void)
         MiniIOSurface *s = surfaceCreate(props, &err);
         assert(s != NULL && err == kIOReturnSuccess);
         assert(s->info.allocSize == 16384);
-        assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 16384);
+        assert(lastSurfaceMemoryAlloc == surface_memory_bytes(16384, 64));
         s->release();
         props->release();
     }
@@ -623,7 +628,7 @@ int main(void)
             MiniIOSurface *s = surfaceCreate(props, &err);
             assert(s != NULL && err == kIOReturnSuccess);
             assert(s->info.allocSize == expected[i]);
-            assert(lastSurfaceMemoryAlloc == PAGE_SIZE + expected[i]);
+            assert(lastSurfaceMemoryAlloc == surface_memory_bytes(expected[i], 0));
             s->release();
             props->release();
         }

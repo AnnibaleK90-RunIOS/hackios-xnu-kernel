@@ -2,6 +2,8 @@
 #include "adreno8_memory_private.h"
 #include "adreno8_hwsched_private.h"
 #include "adreno8_secure_private.h"
+#include "adreno8_smmu_private.h"
+#include "adreno8_bo_private.h"
 
 #define printf adreno8_say
 #define MEMORY_GRANULE 4096u
@@ -322,6 +324,22 @@ adreno8_gpu_faulted(void)
 	return fault;
 }
 
+bool
+adreno8_gpu_software_failed(void)
+{
+	return adreno8_memory_failed;
+}
+
+uint32_t
+adreno8_gpu_hardware_faults(void)
+{
+	uint32_t faults = 0;
+	if (adreno8_gpu_space.is_on && adreno8_space_faulted(&adreno8_gpu_space)) faults |= 1u;
+	if (adreno8_gmu_space.is_on && adreno8_space_faulted(&adreno8_gmu_space)) faults |= 2u;
+	if (adreno8_secure_space.is_on && adreno8_space_faulted(&adreno8_secure_space)) faults |= 4u;
+	return faults;
+}
+
 static struct adreno8_memory_entry *
 adreno8_memory_entry(const struct adreno8_memory *buffer)
 {
@@ -331,6 +349,37 @@ adreno8_memory_entry(const struct adreno8_memory *buffer)
 		}
 	}
 	return NULL;
+}
+
+/* Raw first-fault view: read status, address and syndrome without clearing or stopping anything. */
+void
+adreno8_smmu_snapshot_faults(void)
+{
+	struct adreno8_gpu_space *spaces[] = { &adreno8_gpu_space, &adreno8_gmu_space, &adreno8_secure_space };
+
+	if (!adreno8_smmu.base || !adreno8_smmu_pages || !adreno8_smmu_page)
+		return;
+	for (unsigned i = 0; i < sizeof(spaces) / sizeof(spaces[0]); i++) {
+		struct adreno8_gpu_space *space = spaces[i];
+		uint64_t far;
+		uint32_t cb, fsr, syn0, syn1;
+
+		if (!space->is_on ||
+		    (adreno8_smmu_pages + space->context + 1) * adreno8_smmu_page > adreno8_smmu.size)
+			continue;
+		cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page;
+		fsr = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSR);
+		far = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_LO) |
+		    (uint64_t)adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_HI) << 32;
+		syn0 = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSYNR0);
+		syn1 = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSYNR1);
+		printf("adreno8: first fault SMMU %s fsr=%#x far=%#llx synr=%#x/%#x sctlr=%#x sgfsr=%#x\n",
+		    space->name, fsr, (unsigned long long)far, syn0, syn1,
+		    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_SCTLR),
+		    adreno8_rd(adreno8_smmu.base + SMMU_SGFSR));
+		if ((fsr & FSR_ALL) && space == &adreno8_gpu_space)
+			adreno8_bo_describe_owner("first fault SMMU", far);
+	}
 }
 
 /* Secure buffers have no CPU access left after MP_ASSIGN; publish and acquire

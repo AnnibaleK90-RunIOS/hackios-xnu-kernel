@@ -198,8 +198,18 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		ret = kIOReturnNotReady;
 		goto out;
 	}
+	/* Every named BO must still belong to this client. A missing data BO used to be skipped
+	 * here, which let a stale handle ride along silently; reject it with its source instead. */
+	for (uint32_t i = 0; i < request->nr_bos; i++) {
+		if (buffer(bos[i].handle, "submit.bos") == NULL) {
+			IOLog("AnnibaleGPU: submission rejected: buffer %u at index %u of %u is not live (pid %u)\n",
+			    bos[i].handle, i, request->nr_bos, (uint32_t)fPid);
+			ioUnlock(io, acq);
+			goto out;
+		}
+	}
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
-		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
+		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle, "submit.cmd") : NULL;
 
 		uint64_t address = b ? b->address + cmds[i].submit_offset : 0;
 
@@ -239,9 +249,20 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	began = mach_absolute_time();
 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
 	for (uint32_t i = 0; i < request->nr_bos && !gGPUCoherent; i++) {
-		struct gpu_buffer * b = buffer(bos[i].handle);
+		struct gpu_buffer * b = buffer(bos[i].handle, "submit.cache");
 
 		if (b == NULL) {
+			continue;
+		}
+		/*
+		 * GPU_SUBMIT_BO_TRACK keeps the fence tracking but says no cache push is wanted:
+		 * surfaces are marked drawn without a full flush, and an idle writable host buffer
+		 * (dirty == 0 on the Turnip side) skips its redundant dc cvac.
+		 */
+		if (bos[i].flags & GPU_SUBMIT_BO_TRACK) {
+			if (b->flags & GPU_BUFFER_HOST) {
+				gGPUStat.host_track_skipped += b->size;
+			}
 			continue;
 		}
 		if (b->surface != NULL) {
@@ -253,6 +274,14 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			b->seed = seed;
 			b->pushed = began;
 			annibale_gpu_to_memory(b->surface->kpixels, b->size);
+		} else if (b->flags & GPU_BUFFER_HOST) {
+			if (b->flags & MSM_BO_GPU_READONLY) {
+				/* Read-only host pages were flushed once at import; CPU cannot modify them. */
+				gGPUStat.host_ro_skipped += b->size;
+				continue;
+			}
+			gpuPagesToMemory(b->memory, b->size, false);
+			gGPUStat.host_rw_flushed += b->size;
 		} else if (b->seen && gGPUCached) {
 			gpuPagesToMemory(b->memory, b->size, false);
 		} else {
@@ -300,7 +329,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		char who[24] = "?";
 
 		for (uint32_t i = 0; i < request->nr_bos; i++) {
-			struct gpu_buffer * b = buffer(bos[i].handle);
+			struct gpu_buffer * b = buffer(bos[i].handle, "submit.stat");
 
 			big += b != NULL && b->size >= (4u << 20);
 		}
@@ -323,7 +352,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	 * told; the last submission of a frame names the surface the frame is drawn into.)
 	 */
 	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
-		struct gpu_buffer * b = buffer(bos[i].handle);
+		struct gpu_buffer * b = buffer(bos[i].handle, "submit.fence");
 
 		if (b != NULL) {
 			b->fence = request->fence;
@@ -398,6 +427,8 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
 		    fBufferBytes >> 20, annibale_gpu_irqs() - gGPUIrqsSeen);
+		IOLog("AnnibaleGPU: host-cache/sub: rw_flushed=%llu ro_skipped=%llu track_skipped=%llu\n",
+		    gGPUStat.host_rw_flushed, gGPUStat.host_ro_skipped, gGPUStat.host_track_skipped);
 		gGPUIrqsSeen = annibale_gpu_irqs();
 		uint32_t mhz, changes;
 

@@ -246,6 +246,8 @@ struct annibale_worked {
 #define GPU_BUFFERS             8192            /* a client's, at most */
 #define GPU_CLIENT_QUEUES       16              /* active submitqueues per client */
 #define GPU_BUFFER_MAX          (256u << 20)
+#define GPU_BUFFER_HOST         0x40000000u     /* gpu_buffer.flags: the caller's own pages (0x7c), never pooled */
+#define GPU_SUBMIT_BO_TRACK     0x8000u         /* submit bo flag: fence-track only, skip the redundant cache push */
 #define GPU_SUBMIT_CMDS         128
 #define GPU_A830_SUBMIT_CMDS    82
 #define GPU_ADDRESS_END         0x400000000ull  /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
@@ -353,6 +355,9 @@ annibale_gpu_focal_active(uint64_t now)
 static struct {
 	uint64_t since, flushing, waiting, taking;      /* times of the processor's clock */
 	uint64_t flushed;                       /* bytes sent out of the cache */
+	uint64_t host_ro_skipped;               /* read-only host bytes skipped (flushed once on import) */
+	uint64_t host_track_skipped;            /* tracked-idle host bytes skipped via GPU_SUBMIT_BO_TRACK */
+	uint64_t host_rw_flushed;               /* writable active host bytes flushed */
 	uint32_t submissions, commands, buffers, surfaces, waits, over;
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
 	uint64_t making;                        /* ... and the time it took to make the others */
@@ -387,7 +392,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		IOLockUnlock(gGPULock);
 		if (syncCache) {
 			/* Clean/invalidate stale CPU cache lines before CPU reads GPU-rendered DRAM pixels. */
-			annibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
+			annibale_gpu_to_memory(surface->kpixels, round_page_64(surface->info.allocSize));
 		}
 	}
 	return done;
@@ -623,10 +628,9 @@ millisecondsUntil(const struct msm_timespec * when)
 
 	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
 	left = when->seconds * (int64_t) NSEC_PER_SEC + when->nanoseconds - (int64_t) now;
-	if (left <= 0) {
-		return 0;
-	}
-	return (uint64_t) left / NSEC_PER_MSEC > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : (uint64_t) left / NSEC_PER_MSEC;
+	if (left <= 0) return 0;
+	left = (left + (int64_t)NSEC_PER_MSEC - 1) / (int64_t)NSEC_PER_MSEC;
+	return (uint64_t)left > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : (uint64_t)left;
 }
 
 /*
@@ -651,9 +655,9 @@ waitOver(const struct msm_timespec * when, uint32_t fence)
 
 static bool
 waitTimedFence(const char * kind, uint32_t fence, const struct msm_timespec * timeout, bool nosync,
-    IOReturn failRet, IOReturn * ret)
+    bool poll, IOReturn failRet, IOReturn * ret)
 {
-	uint64_t patience = nosync ? 0 : millisecondsUntil(timeout);
+	uint64_t patience = (nosync || poll) ? 0 : millisecondsUntil(timeout);
 
 	fenceWaitEntry(kind, fence, patience);
 	if (gpuWait(fence, patience)) {
@@ -661,7 +665,7 @@ waitTimedFence(const char * kind, uint32_t fence, const struct msm_timespec * ti
 	}
 	fenceWaitFailed(kind, fence);
 	*ret = failRet;
-	if (patience == 0 && !nosync) {
+	if (patience == 0 && !nosync && !poll) {
 		waitOver(timeout, fence);
 	}
 	return false;
@@ -676,7 +680,11 @@ class IOGPU : public IOService
 
 OSDefineMetaClassAndStructors(IOGPU, IOService);
 
-class AnnibaleGPU : public IOGPU
+/* NX789J binaries match RedwoodGPU; AnnibaleGPU derives from it so metaCast() matches both. */
+class RedwoodGPU : public IOGPU { OSDeclareDefaultStructors(RedwoodGPU); };
+OSDefineMetaClassAndStructors(RedwoodGPU, IOGPU);
+
+class AnnibaleGPU : public RedwoodGPU
 {
 	OSDeclareDefaultStructors(AnnibaleGPU);
 
@@ -684,7 +692,7 @@ public:
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 };
 
-OSDefineMetaClassAndStructors(AnnibaleGPU, IOGPU);
+OSDefineMetaClassAndStructors(AnnibaleGPU, RedwoodGPU);
 
 bool
 AnnibaleGPU::start(IOService * provider)
@@ -768,6 +776,7 @@ struct gpu_buffer {
 	uint64_t                        pushed;         /* ... and when that was */
 	bool                            seen, pooled;   /* seen: mapped by program; pooled: came from gemNew and not shared */
 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+	uint32_t                        generation;     /* incremented whenever this handle slot is given out */
 };
 
 /*
@@ -837,12 +846,13 @@ class AnnibaleGPUUserClient : public IOUserClient
 	uint64_t                fBufferBytes;
 	uint32_t                fSubmits;
 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
+	uint32_t                fNextGeneration;
 	struct gpu_left         fLeft[GPU_LEFT];
 	uint32_t                fLeftCount;
 	struct gpu_kept *       fKept;                  /* allocated with fBuffers: GPU_KEPT of them would not fit the object itself */
 	uint64_t                fKeptBytes;
 
-	struct gpu_buffer * buffer(uint32_t handle);
+	struct gpu_buffer * buffer(uint32_t handle, const char *why = "?");
 	uint32_t lastUse(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle, IOReturn * error,
 	    struct gpu_garbage * garbage = NULL);
@@ -957,7 +967,7 @@ AnnibaleGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, 
 		return kIOReturnUnsupported;
 	}
 	IOLockLock(gGPULock);
-	b = buffer(type);
+	b = buffer(type, "map");
 	if (b != NULL) {
 		b->memory->retain();
 		b->seen = true;
@@ -1116,11 +1126,11 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 		waitBegan = mach_absolute_time();
 		gpuLockIoctl(selector);
 		if (selector == kMsmWaitFence) {
-			waitTimedFence("fence", r.waitFence.fence, &r.waitFence.timeout, false, kIOReturnTimeout, &ret);
+			waitTimedFence("fence", r.waitFence.fence, &r.waitFence.timeout, false, (r.waitFence.flags & 1u) != 0, kIOReturnTimeout, &ret);
 		} else {
 			for (int pass = 0; pass < 2 && (fence = lastUse(r.cpuPrep.handle)) != 0; pass++) {
 				if (!waitTimedFence("cpu-prep", fence, &r.cpuPrep.timeout, r.cpuPrep.op & MSM_PREP_NOSYNC,
-				    kIOReturnBusy, &ret) || lastUse(r.cpuPrep.handle) == fence) {
+				    false, kIOReturnBusy, &ret) || lastUse(r.cpuPrep.handle) == fence) {
 					break;
 				}
 			}
@@ -1171,7 +1181,7 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 		ret = show(&r.show);
 		break;
 	default:
-		IOLog("AnnibaleGPU: request %#x (%zu bytes) is not known here\n", selector, size);
+		if (selector != 0x4e) IOLog("AnnibaleGPU: request %#x (%zu bytes) from pid %u is not known here\n", selector, size, (uint32_t)fPid);
 		ret = kIOReturnUnsupported;
 		break;
 	}

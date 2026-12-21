@@ -24,11 +24,19 @@ extern struct adreno8_block adreno8_smmu;
 enum gpu_state { GPU_COLD, GPU_PREPARED, GPU_CP_READY, GPU_UNSECURE, GPU_TESTED, GPU_FAILED };
 static enum gpu_state gpu_state;
 static struct adreno8_memory *sqe, *aqe, *powerup, *scratch, *ring;
-static bool oob_requested, oob_acked, oob_held, gpu_hang_dumped;
+static bool oob_requested, oob_acked, oob_held, gpu_hang_dumped, gpu_fault_snapshotted;
+static uint32_t gpu_snapshot_read(uint32_t reg);
+static void gpu_fault_snapshot(uint32_t rbbm, uint32_t global);
 
 static bool
 gpu_fail(const char *what)
 {
+	if (!gpu_fault_snapshotted && gpu_state != GPU_FAILED && adreno8_gpu.base && adreno8_gpu.size) {
+		uint32_t gx = adreno8_gmu.base ? adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS) : 0;
+		bool up = GMU_PWR_GX_UP(gx) != 0;
+		gpu_fault_snapshot(up ? gpu_snapshot_read(GEN8_RBBM_INT_0_STATUS) : 0,
+		    up ? gpu_snapshot_read(GEN8_CP_INTERRUPT_STATUS_GLOBAL) : 0);
+	}
 	gpu_state = GPU_FAILED;
 	printf("adreno8: GPU %s failed; OOB requested=%u acknowledged=%u; resources retained until cold reset\n",
 	    what, oob_requested, oob_acked);
@@ -70,6 +78,113 @@ gpu_write(uint32_t reg, uint32_t value)
 		adreno8_put(&adreno8_gpu, "command register", 4u * reg, value);
 	else
 		adreno8_wr(adreno8_gpu.base + 4u * reg, value);
+}
+
+static uint32_t
+gpu_snapshot_read(uint32_t reg)
+{
+	if (!adreno8_gpu.base || reg >= adreno8_gpu.size / sizeof(uint32_t))
+		return 0xffffffffu;
+	adreno8_settle();
+	return adreno8_rd(adreno8_gpu.base + 4u * reg);
+}
+
+static void
+gpu_snapshot_write(uint32_t reg, uint32_t value)
+{
+	if (!adreno8_gpu.base || reg >= adreno8_gpu.size / sizeof(uint32_t))
+		return;
+	adreno8_settle();
+	adreno8_wr(adreno8_gpu.base + 4u * reg, value);
+}
+
+/* Capture the CP/HW/SW fault detail while GX is still up; gpu_fail() closes the dump window. */
+static void
+gpu_fault_snapshot(uint32_t rbbm, uint32_t global)
+{
+	static const char *const sw_bits[] = {
+		"CSFRBWRAP", "CSFIB1WRAP", "CSFIB2WRAP", "CSFIB3WRAP", "CSFSDSWRAP", "CSFMRBWRAP", "CSFVSDWRAP",
+		NULL, "OPCODEERROR", "VSDPARITYERROR", "REGISTERPROTECTIONERROR", "ILLEGALINSTRUCTION", "SMMUFAULT",
+		"VBIFRESPCLIENT", NULL, NULL, NULL, NULL, NULL, "VBIFRESPTYPE", NULL, "VBIFRESPREAD", "VBIFRESP",
+		"RTWROVF", "LRZRTWROVF", "LRZRTREFCNTOVF", "LRZRTCLRRESMISS"
+	};
+	static const char *const hw_bits[] = {
+		"RBFAULT", "IB1FAULT", "IB2FAULT", "IB3FAULT", "SDSFAULT", "MRBFAULT", "VSDFAULT",
+		NULL, "SQEREADBURSTOVF", "EVENTENGINEOVF", "UCODEERROR"
+	};
+	uint32_t gx = adreno8_gmu.base ? adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS) : 0;
+	uint32_t masks = global & A8_CP_GLOBAL_MASK;
+
+	if (gpu_fault_snapshotted)
+		return;
+	gpu_fault_snapshotted = true;
+	printf("adreno8: first fault RBBM_INT=%#x CP_GLOBAL=%#x GX=%u\n", rbbm, global, GMU_PWR_GX_UP(gx));
+	if (!GMU_PWR_GX_UP(gx) || !adreno8_gpu.base) {
+		adreno8_smmu_snapshot_faults();
+		return;
+	}
+	printf("adreno8: first fault RBBM_STATUS=%#x RB_RPTR=%u/%u WPTR=%u UCHE=%#x\n",
+	    gpu_snapshot_read(GEN8_RBBM_STATUS), gpu_snapshot_read(GEN8_CP_RB_RPTR_BR),
+	    gpu_snapshot_read(GEN8_CP_RB_RPTR_BV), gpu_snapshot_read(GEN8_CP_RB_WPTR_GC),
+	    gpu_snapshot_read(GEN8_UCHE_CLIENT_PF));
+	printf("adreno8: first fault RBBM_STATUS1=%#x GFX=%#x GFX_BR=%#x GFX_BV=%#x MISC=%#x RLERR=%#x/%#x CP2GMU=%#x\n",
+	    gpu_snapshot_read(GEN8_RBBM_STATUS1), gpu_snapshot_read(GEN8_RBBM_GFX_STATUS),
+	    gpu_snapshot_read(GEN8_RBBM_GFX_BR_STATUS), gpu_snapshot_read(GEN8_RBBM_GFX_BV_STATUS),
+	    gpu_snapshot_read(GEN8_RBBM_MISC_STATUS), gpu_snapshot_read(GEN8_CP_RL_ERROR_DETAILS_0),
+	    gpu_snapshot_read(GEN8_CP_RL_ERROR_DETAILS_1), gpu_snapshot_read(GEN8_CP_CP2GMU_STATUS));
+	for (uint32_t pipe = A8_PIPE_BR; pipe <= A8_PIPE_DDE_BV; pipe++) {
+		uint32_t bit = pipe - 1;
+
+		if (masks != 0 && !(masks & ((1u << bit) | (1u << (bit + 16)))))
+			continue;
+		if (masks == 0 && pipe != A8_PIPE_BR)
+			continue;
+		gpu_snapshot_write(GEN8_CP_APERTURE_CNTL_HOST, pipe << 12);
+		if (gpu_snapshot_read(GEN8_CP_APERTURE_CNTL_HOST) != (pipe << 12)) {
+			printf("adreno8: first fault pipe %u aperture readback failed\n", pipe);
+			continue;
+		}
+		uint32_t sw = gpu_snapshot_read(GEN8_CP_INTERRUPT_STATUS_PIPE);
+		uint32_t hw = gpu_snapshot_read(GEN8_CP_HW_FAULT_STATUS_PIPE);
+		uint32_t protect = gpu_snapshot_read(GEN8_CP_PROTECT_STATUS_PIPE);
+		uint32_t pstat = gpu_snapshot_read(GEN8_CP_PIPE_STATUS_PIPE);
+		uint32_t sqe = gpu_snapshot_read(GEN8_CP_SQE_STATUS_PIPE);
+		uint64_t ib1 = gpu_snapshot_read(GEN8_CP_IB1_BASE_PIPE) |
+		    (uint64_t)gpu_snapshot_read(GEN8_CP_IB1_BASE_PIPE + 1) << 32;
+		uint32_t ib1_rem = gpu_snapshot_read(GEN8_CP_IB1_BASE_PIPE + 2);
+		uint32_t ib1_init = gpu_snapshot_read(GEN8_CP_IB1_BASE_PIPE + 3);
+		uint64_t ib2 = gpu_snapshot_read(GEN8_CP_IB2_BASE_PIPE) |
+		    (uint64_t)gpu_snapshot_read(GEN8_CP_IB2_BASE_PIPE + 1) << 32;
+		uint32_t ib2_rem = gpu_snapshot_read(GEN8_CP_IB2_BASE_PIPE + 2);
+		uint32_t ib2_init = gpu_snapshot_read(GEN8_CP_IB2_BASE_PIPE + 3);
+
+		printf("adreno8: first fault pipe %u SW=%#x HW=%#x PROTECT=%#x PIPE=%#x SQE=%#x IB1=%#llx rem %u/%u IB2=%#llx rem %u/%u\n",
+		    pipe, sw, hw, protect, pstat, sqe, (unsigned long long)ib1, ib1_rem, ib1_init,
+		    (unsigned long long)ib2, ib2_rem, ib2_init);
+		for (unsigned i = 0; i < A8_COUNT(sw_bits); i++)
+			if ((sw & (1u << i)) && sw_bits[i] != NULL)
+				printf("adreno8: first fault pipe %u SW bit %u: %s\n", pipe, i, sw_bits[i]);
+		for (unsigned i = 0; i < A8_COUNT(hw_bits); i++)
+			if ((hw & (1u << i)) && hw_bits[i] != NULL)
+				printf("adreno8: first fault pipe %u HW bit %u: %s\n", pipe, i, hw_bits[i]);
+		if (sw & (1u << 8)) {
+			gpu_snapshot_write(GEN8_CP_SQE_STAT_ADDR_PIPE, 1);
+			printf("adreno8: first fault pipe %u opcode=%#x\n", pipe,
+			    gpu_snapshot_read(GEN8_CP_SQE_STAT_DATA_PIPE));
+			for (uint32_t i = 0; i < 4; i++) {
+				gpu_snapshot_write(GEN8_CP_SQE_STAT_ADDR_PIPE, i);
+				printf("adreno8: first fault pipe %u SQE_STAT[%u]=%#x\n", pipe, i,
+				    gpu_snapshot_read(GEN8_CP_SQE_STAT_DATA_PIPE));
+			}
+		}
+		if (sw & (1u << 10))
+			printf("adreno8: first fault pipe %u protect %s addr=%#x\n", pipe,
+			    protect & (1u << 20) ? "READ" : "WRITE", protect & 0x3ffffu);
+		if (ib1 != 0)
+			adreno8_bo_describe_owner("first fault IB1", ib1);
+	}
+	gpu_snapshot_write(GEN8_CP_APERTURE_CNTL_HOST, 0);
+	adreno8_smmu_snapshot_faults();
 }
 
 static uint32_t
@@ -566,6 +681,11 @@ adreno8_gpu_hang_dump(void)
 	if (gpu_hang_dumped)
 		return;
 	gpu_hang_dumped = true;
+	if (!gpu_fault_snapshotted && gpu_state != GPU_FAILED && adreno8_gpu.base && adreno8_gmu.base) {
+		bool up = GMU_PWR_GX_UP(adreno8_rd(adreno8_gmu.base + GMU_PWR_CLK_STATUS)) != 0;
+		gpu_fault_snapshot(up ? gpu_snapshot_read(GEN8_RBBM_INT_0_STATUS) : 0,
+		    up ? gpu_snapshot_read(GEN8_CP_INTERRUPT_STATUS_GLOBAL) : 0);
+	}
 
 	/* Read always-on GMU and HFI queue state before OOB acquire alters GMU2HOST or power status. */
 	adreno8_hfi_hang_dump();
@@ -972,6 +1092,7 @@ void
 adreno8_gpu_reset_for_recovery(void)
 {
 	gpu_hang_dumped = false;
+	gpu_fault_snapshotted = false;
 	oob_requested = false;
 	oob_acked = false;
 	oob_held = false;

@@ -170,7 +170,7 @@ AnnibaleGPUUserClient::gemClose(uint32_t handle)
 	IOReturn ret = kIOReturnSuccess;
 
 	gpuLockIoctl(kDrmGemClose);
-	struct gpu_buffer * b = buffer(handle);
+	struct gpu_buffer * b = buffer(handle, "gem_close");
 
 	if (b == NULL) {
 		ret = kIOReturnBadArgument;
@@ -256,12 +256,16 @@ AnnibaleGPUUserClient::free(void)
 }
 
 struct gpu_buffer *
-AnnibaleGPUUserClient::buffer(uint32_t handle)
+AnnibaleGPUUserClient::buffer(uint32_t handle, const char *why)
 {
 	if (handle == 0 || handle > GPU_BUFFERS || fBuffers[handle - 1].memory == NULL) {
 		/* (a program that names a buffer it has given back draws into somebody else's next: worth knowing) */
-		if (handle != 0 && fStrangers++ < 16) {
-			IOLog("AnnibaleGPU: buffer %u is asked for and is not there\n", handle);
+		if (handle != 0 && fStrangers++ < 32) {
+			struct gpu_buffer *slot = handle <= GPU_BUFFERS ? &fBuffers[handle - 1] : NULL;
+
+			IOLog("AnnibaleGPU: buffer %u is asked for and is not there (pid %u, %s, last generation %u, live %u)\n",
+			    handle, (uint32_t)fPid, why != NULL ? why : "?", slot != NULL ? slot->generation : 0,
+			    fBufferCount);
 		}
 		return NULL;
 	}
@@ -278,7 +282,7 @@ AnnibaleGPUUserClient::buffer(uint32_t handle)
 uint32_t
 AnnibaleGPUUserClient::lastUse(uint32_t handle)
 {
-	struct gpu_buffer * b = buffer(handle);
+	struct gpu_buffer * b = buffer(handle, "cpu_prep");
 	uint32_t fence, drawn;
 
 	if (b == NULL) {
@@ -363,7 +367,7 @@ AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
 		}
 		ret = kIOReturnUnsupported;
 	} else if (request->info == MSM_INFO_GET_FLAGS) {
-		request->value = b->flags;
+		request->value = b->flags & ~GPU_BUFFER_HOST;
 	} else if (request->info != MSM_INFO_SET_NAME) {            /* a name for somebody's debugger: not kept */
 		ret = kIOReturnUnsupported;
 	}
@@ -544,6 +548,7 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
 		return NULL;
 	}
 	b->address = address;
+	b->generation = ++fNextGeneration;
 	/* one entry for each 4 KB, one lookup for each physically contiguous run of them */
 	addr64_t phys = 0;
 	IOByteCount length = 0;
@@ -583,6 +588,7 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
 	b->seed = 0;
 	b->pushed = 0;
 	b->seen = false;
+	b->pooled = false;
 	b->fence = 0;
 	b->surface = NULL;
 	fBufferCount++;
@@ -627,7 +633,8 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
 {
 	struct gpu_kept * place = NULL;
 
-	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL) {
+	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || (flags & GPU_BUFFER_HOST) != 0 ||
+	    OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL) {
 		return false;
 	}
 	for (uint32_t evicts = 0;; evicts++) {
@@ -816,6 +823,7 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 
 			b = &fBuffers[h];
 			bzero(b, sizeof(*b));
+			b->generation = ++fNextGeneration;
 			b->address = found->address;
 			b->size = found->size;
 			b->flags = found->flags;
@@ -929,15 +937,26 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 		return kIOReturnUnsupported;
 	}
 	size = round_page_64(s->info.allocSize);
+	/* Height-aligned (four rows) layouts can ask for rows past the surface allocation; map the
+	 * extra pages too and report that mapped size as the BO. */
+	uint64_t mapped = round_page_64((uint64_t)s->info.allocSize + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
 	IOMemoryDescriptor * pixelsMemory = s->backing != NULL ? s->backing : s->memory;
 	uint64_t pixelsOffset = s->backing != NULL ? s->backingOffset : PAGE_SIZE;
-	memory = IOSubMemoryDescriptor::withSubRange(pixelsMemory, pixelsOffset, size, kIODirectionInOut);
-	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
-		OSSafeReleaseNULL(memory);
+	uint64_t available = (pixelsMemory != NULL && pixelsMemory->getLength() > pixelsOffset) ?
+	    pixelsMemory->getLength() - pixelsOffset : 0;
+	if (mapped > available) {
+		mapped = available & ~((uint64_t)PAGE_SIZE - 1);
+	}
+	if (size == 0 || mapped < size || mapped > GPU_BUFFER_MAX) {
 		MiniIOSurfaceDrop(s);
 		return kIOReturnNoMemory;
 	}
-	request->size = size;
+	memory = IOSubMemoryDescriptor::withSubRange(pixelsMemory, pixelsOffset, mapped, kIODirectionInOut);
+	if (memory == NULL) {
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
+	request->size = mapped;
 	request->offset = s->info.offset;
 	request->rowBytes = s->info.bytesPerRow;
 	request->width = s->info.width;
@@ -974,7 +993,7 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(pixelsMemory, pixelsOffset, size, 0, &request->handle, &error, &garbage)) != NULL) {
+	} else if ((b = newBuffer(pixelsMemory, pixelsOffset, mapped, 0, &request->handle, &error, &garbage)) != NULL) {
 		b->surface = s;
 		b->pooled = false;
 		gGPUStat.surfaces++;
@@ -1008,8 +1027,10 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
  * long as the buffer is there (IOGeneralMemoryDescriptor::free completes the prepare), so a program
  * that unmaps them first takes nothing from the GPU. Memory the program may only read (backboardd's
  * images: cmd35-bo8) is wired for reading and is read-only to the GPU and in the second mapping.
- * Only with gpu_coherent=1: submit() pushes none of these pages out of the cache, and there the
- * GPU snoops the caches itself.
+ *
+ * The default import works in the write-combined memory the GPU expects: all pages are pushed to
+ * memory once here, and writable pages again before each submission that names them. Read-only
+ * pages are never pushed again; GPU_SUBMIT_BO_TRACK lets the caller skip an idle writable buffer.
  */
 IOReturn
 AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu_io_stat * io)
@@ -1020,9 +1041,6 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu
 	uint32_t flags = 0;
 	IOReturn ret;
 
-	if (!gGPUCoherent) {
-		return kIOReturnUnsupported;
-	}
 	if (request->size == 0 || request->size > GPU_BUFFER_MAX || ((request->address | request->size) & 4095) != 0) {
 		return kIOReturnBadArgument;
 	}
@@ -1047,6 +1065,11 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu
 		memory->release();
 		return ret;
 	}
+	/* Clean CPU D-cache once at import, outside gGPULock: read-only pages and freshly imported
+	 * host memory are visible to the GPU before its first read. */
+	gpuPagesToMemory(memory, request->size, false);
+	annibale_gpu_to_memory(NULL, 0);
+	flags |= GPU_BUFFER_HOST;
 	uint64_t acq = ioLock(io, kAnnibaleMemory);
 	IOReturn error = kIOReturnNoMemory;
 	struct gpu_garbage garbage = {};
@@ -1055,6 +1078,7 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu
 		error = kIOReturnNotReady;
 	} else if ((b = newBuffer(memory, 0, request->size, flags, &request->handle, &error, &garbage)) != NULL) {
 		b->pooled = false;
+		b->seen = true;
 		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
 		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
 	}

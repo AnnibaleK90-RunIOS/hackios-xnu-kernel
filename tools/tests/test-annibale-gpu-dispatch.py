@@ -138,6 +138,8 @@ uint32_t adreno8_hfi_irq_count(void) { return 0; }
 void adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us) { (void)seen; (void)poll_us; (void)longest_us; }
 bool adreno8_context_close(void) { assert(bo_open); close_calls++; return true; }
 bool adreno8_gpu_faulted(void) { return !bo_open; }
+bool adreno8_gpu_software_failed(void) { return !bo_open; }
+uint32_t adreno8_gpu_hardware_faults(void) { return 0; }
 void adreno8_speed_tick(void) { assert(bo_open); speed_ticks++; }
 void adreno8_speed_idle_tick(void) { assert(bo_open); }
 uint64_t adreno8_retired_total = 1920;
@@ -500,7 +502,7 @@ def main():
         struct IOUserClient:IOService{};
         struct AnnibaleGPUUserClient:IOUserClient{uint32_t fClientType=0;gpu_buffer *fBuffers=nullptr;gpu_kept *fKept=nullptr;unsigned enlisted=0;
         void enlist(bool in){assert(in && gGPULock->depth==1);++enlisted;} bool start(IOService*) override;};
-        '''+function(source,"AnnibaleGPUUserClient::start")+'''
+        '''+function(source,"AnnibaleGPUUserClient::start")+function(source,"AnnibaleGPU::start")+'''
         static int entry(unsigned selector){'''+ready_block+'''return kIOReturnSuccess;}
         static int parameter(){int ret=kIOReturnSuccess;struct{struct{uint32_t param;uint64_t value;}param;}r{};
         switch(kMsmGetParam){'''+param_block+'''}return ret;}

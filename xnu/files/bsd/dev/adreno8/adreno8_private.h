@@ -420,6 +420,8 @@ void
 adreno8_space_off(struct adreno8_gpu_space *space, uint32_t match);
 bool
 adreno8_space_faulted(struct adreno8_gpu_space *space);
+void
+adreno8_smmu_snapshot_faults(void);
 bool
 adreno8_space_clear_fault(struct adreno8_gpu_space *space);
 bool

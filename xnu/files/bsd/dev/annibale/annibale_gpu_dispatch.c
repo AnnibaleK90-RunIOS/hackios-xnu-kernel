@@ -333,8 +333,10 @@ annibale_gpu_report(const char *why)
 	if (!annibale_platform_is_annibale()) {
 		return;
 	}
-	adreno8_say("adreno8: AnnibaleGPU %s; last timestamp %u, retired %u; SMMU fault %u\n",
-	    why, adreno8_context_last(), adreno8_context_retired(), adreno8_gpu_faulted());
+	uint32_t hardware = adreno8_gpu_hardware_faults();
+	adreno8_say("adreno8: AnnibaleGPU %s; last timestamp %u, retired %u; software_failed=%u, hardware_faults=%u (gpu=%u gmu=%u secure=%u)\n",
+	    why, adreno8_context_last(), adreno8_context_retired(), adreno8_gpu_software_failed() ? 1u : 0u,
+	    hardware, hardware & 1u, (hardware >> 1) & 1u, (hardware >> 2) & 1u);
 	for (unsigned i = 0; i < 30 && adreno8_hfi_poll(); i++) {
 		adreno8_sleep_us(100000);
 	}

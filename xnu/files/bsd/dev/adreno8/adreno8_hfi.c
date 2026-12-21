@@ -129,7 +129,8 @@ adreno8_hfi_health(void)
 		return false;
 	}
 	if ((adreno8_direct_ring || adreno8_gpu8_secure_mode == SECURE_MODE_TRANSLATION_B) && adreno8_gpu_faulted()) {
-		printf("adreno8: HFI stopped after an address-space fault\n");
+		printf("adreno8: HFI stopped after GPU fault (software=%u hardware=%u)\n",
+		    adreno8_gpu_software_failed() ? 1u : 0u, adreno8_gpu_hardware_faults());
 		return false;
 	}
 	return true;

@@ -522,8 +522,8 @@ publishAccelerator(IOService * provider)
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
 		if (gAcceleratorTakesProperties && metal_native != 0) {
-			accelerator->setProperty(kAcceleratorPluginNameKey, "AnnibaleMetal");
-			accelerator->setProperty(kAcceleratorPluginClassNameKey, "AnnibaleMetalDevice");
+			accelerator->setProperty(kAcceleratorPluginNameKey, "RedwoodMetal");
+			accelerator->setProperty(kAcceleratorPluginClassNameKey, "NativeAdrenoMetalDevice");
 			accelerator->setProperty(kAcceleratorGLESMetalBundleNameKey, "AppleMetalGLRenderer");
 		}
 		accelerator->registerService();

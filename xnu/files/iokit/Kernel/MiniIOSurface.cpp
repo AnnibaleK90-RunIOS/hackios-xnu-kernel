@@ -680,9 +680,12 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 		s->backingLength = wrapped ? alloc : alignUp(alloc, (uint32_t) PAGE_SIZE);
 	}
 
-	/* IOSurfaceGetAllocSize reports the buffer size; its owned backing remains page-aligned. */
-	s->memory = surfaceMemory(parent != NULL ? PAGE_SIZE :
-	    (vm_size_t) PAGE_SIZE + (wrapped ? 0 : alignUp(alloc, (uint32_t) PAGE_SIZE)));
+	/* IOSurfaceGetAllocSize reports the buffer size; its owned backing remains page-aligned.
+	 * Non-wrapped surfaces carry the extra four-row gap and guard page that the GPU's
+	 * four-row-aligned image layouts can touch past allocSize (AnnibaleGPUMemory.inc). */
+	vm_size_t backingBytes = wrapped ? (vm_size_t) PAGE_SIZE :
+	    (vm_size_t) PAGE_SIZE + (vm_size_t) alignUp((uint64_t) alloc + 4 * (uint64_t) bpr, (uint32_t) PAGE_SIZE) + PAGE_SIZE;
+	s->memory = surfaceMemory(parent != NULL ? PAGE_SIZE : backingBytes);
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);

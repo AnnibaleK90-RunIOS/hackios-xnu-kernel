@@ -52,6 +52,7 @@ static int kernel_map;
 static unsigned adreno8_step;
 static bool adreno8_gpu_stall;
 static bool adreno8_gpu_coherent;
+static bool adreno8_tlb_by_address = true;
 static bool adreno8_direct_ring;
 static bool bootarg_present;
 static uint32_t bootarg_value;
