@@ -805,6 +805,8 @@ struct apfs_decmpfs_disk_header {
 #define APFS_DECMPFS_TYPE_LZBITMAP_ATTR 13  /* LZBITMAP, bytes in the attribute */
 #define APFS_DECMPFS_TYPE_LZBITMAP_RSRC 14  /* LZBITMAP, 64 KB pieces in the resource fork behind
                                                a table of n+1 little-endian offsets */
+#define APFS_DECMPFS_TYPE_DATALESS_FILE 0x80000001u /* placeholder; data is fetched by FileProvider */
+#define APFS_DECMPFS_TYPE_DATALESS_PKG  0x80000002u /* directory package placeholder */
 
 /* the pieces a resource-fork-compressed file is cut into */
 #define APFS_DECMPFS_BLOCK_SIZE 65536

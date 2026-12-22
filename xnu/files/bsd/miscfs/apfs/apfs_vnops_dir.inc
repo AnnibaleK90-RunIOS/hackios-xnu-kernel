@@ -193,13 +193,15 @@ apfs_vnop_link(struct vnop_link_args *ap)
 	return error;
 }
 
-/* An object that lost its last name and is not open: its pages and its vnode go too. */
+/*
+ * An object that lost its last name and is not open: its vnode goes.  vclean() flushes
+ * and invalidates the pages (VNOP_FSYNC, ubc_msync with UBC_SYNC) before ubc_destroy_named();
+ * truncating the UBC here was an extra asynchronous invalidate that could still be paging
+ * when vclean() reached vm_object_destroy(), leaving vm_object_paging_wait() stuck.
+ */
 static void
 apfs_wgone(vnode_t vp)
 {
-	if (vnode_isreg(vp)) {
-		ubc_setsize(vp, 0);
-	}
 	vnode_recycle(vp);
 }
 

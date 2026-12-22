@@ -28,6 +28,24 @@
 #define APFS_IOC_SET_SYNCROOT       _IOW('J', 72, uint32_t)
 #define APFS_IOC_GET_SYNCROOT       _IOR('J', 72, uint32_t)
 #define APFS_IOC_PARENT_SYNCROOT    _IOR('J', 74, uint64_t)
+/* FileProvider / bird / FileProviderDaemon see the native APFS fsctls on iOS 26. */
+#define APFS_IOC_GET_DIR_STATS      _IOWR('J', 32, uint8_t[40])
+#define APFS_IOC_SET_DATALESS_CMPFS _IOW('J', 57, uint8_t[16])
+#define APFS_IOC_GET_PURGEABLE_FLAGS _IOR('J', 71, uint64_t)
+#define APFS_IOC_UPDATE_PURGENCY    _IOWR('J', 79, uint8_t[24])
+#define APFS_IOC_REVOKE_CHILDREN    _IOWR('J', 94, uint64_t)
+#define APFS_IOC_GET_PURGEABLE_STATS _IOR('J', 109, uint8_t[48])
+#define APFS_IOC_SET_PURGEABLE_EXT  _IOWR('J', 111, uint8_t[48])
+#define APFS_IOC_GET_PURGEABLE_STATS_EXT _IOWR('J', 112, uint8_t[232])
+#define APFS_IOC_QUERY_PURGEABLE_BYTES _IOWR('J', 113, uint8_t[272])
+#define APFS_IOC_GET_SYNC_ROOT      _IOR('J', 115, uint64_t)
+#define APFS_IOC_UNSET_DATALESS_CMPFS _IOW('J', 122, uint32_t)
+#define APFS_IOC_GET_PURGEABLE_FLAGS_EXT _IOR('J', 123, uint8_t[16])
+
+struct apfs_dataless_cmpfs_arg {
+	uint64_t data_ptr;
+	uint64_t data_len;
+};
 
 /* The inode record again after a change to the object; with the exclusive lock held. */
 static void
@@ -147,6 +165,11 @@ apfs_vnop_write(struct vnop_write_args *ap)
 	}
 	if (resid == 0) {
 		return 0;
+	}
+	error = apfs_materialize_dataless(vp, NAMESPACE_HANDLER_WRITE_OP,
+	    (int64_t)uio_offset(uio), (int64_t)resid, NULL, 0);
+	if (error != 0) {
+		return error;
 	}
 	if (an->an_ino.bsd_flags & UF_COMPRESSED) {
 		printf("apfs: write ino %llu refused: UF_COMPRESSED (EPERM)\n", an->an_id);
@@ -400,11 +423,11 @@ apfs_vnop_fsync(struct vnop_fsync_args *ap)
 	return apfs_wdata_dirty(am) ? apfs_wflush(am) : 0;
 }
 
-/* The nearest proper ancestor of an_id's directory that is a sync root, 0 if none (shared lock). */
+/* The nearest sync root at an_id or above it, 0 if none (shared lock). */
 static uint64_t
-apfs_parent_syncroot(struct apfs_mount *am, struct apfs_node *an)
+apfs_syncroot_from(struct apfs_mount *am, uint64_t at)
 {
-	uint64_t at = an->an_parent, found = 0;
+	uint64_t found = 0;
 	struct apfs_inode ino;
 
 	apfs_lock_shared(am);
@@ -423,6 +446,129 @@ apfs_parent_syncroot(struct apfs_mount *am, struct apfs_node *an)
 	}
 	apfs_unlock_shared(am);
 	return found;
+}
+
+/* The nearest proper ancestor of an_id's directory that is a sync root, 0 if none. */
+static uint64_t
+apfs_parent_syncroot(struct apfs_mount *am, struct apfs_node *an)
+{
+	return apfs_syncroot_from(am, an->an_parent);
+}
+
+static uint64_t
+apfs_self_or_ancestor_syncroot(struct apfs_mount *am, struct apfs_node *an, vnode_t vp)
+{
+	return apfs_syncroot_from(am, vnode_isdir(vp) ? an->an_id : an->an_parent);
+}
+
+/* FileProvider's placeholder creation: validate the decmpfs header, empty any data fork,
+ * keep the header as com.apple.decmpfs, and mark the inode compressed. */
+static int
+apfs_set_dataless_cmpfs_attrs(struct apfs_mount *am, vnode_t vp, struct apfs_node *an,
+    caddr_t data)
+{
+	struct apfs_dataless_cmpfs_arg arg;
+	uint8_t *kbuf;
+	size_t klen;
+	uint32_t magic, type;
+	uint64_t logical = 0;
+	int error;
+
+	if (data == NULL) {
+		return EINVAL;
+	}
+	if (apfs_wtx_of(am) == NULL) {
+		return EROFS;
+	}
+	if (!vnode_isreg(vp) && !vnode_isdir(vp)) {
+		return EINVAL;
+	}
+	bcopy(data, &arg, sizeof(arg));
+	if (arg.data_ptr == 0 || arg.data_len < 16 || arg.data_len > 3802) {
+		return EINVAL;
+	}
+	klen = (size_t)arg.data_len;
+	kbuf = kalloc_data(klen, Z_WAITOK);
+	if (kbuf == NULL) {
+		return ENOMEM;
+	}
+	error = copyin((user_addr_t)arg.data_ptr, kbuf, klen);
+	if (error == 0) {
+		memcpy(&magic, kbuf, sizeof(magic));
+		memcpy(&type, kbuf + 4, sizeof(type));
+		if (magic != APFS_DECMPFS_MAGIC ||
+		    (type != APFS_DECMPFS_TYPE_DATALESS_FILE &&
+		    type != APFS_DECMPFS_TYPE_DATALESS_PKG)) {
+			error = EINVAL;
+		}
+		for (unsigned i = 0; error == 0 && i < 8; i++) {
+			logical |= (uint64_t)kbuf[8 + i] << (8 * i);
+		}
+	}
+	if (error == 0 && vnode_isreg(vp) && an->an_size != 0) {
+		lck_rw_lock_exclusive(&an->an_rwlock);
+		error = apfs_wresize(vp, an, 0, 0);
+		lck_rw_unlock_exclusive(&an->an_rwlock);
+	}
+	if (error == 0) {
+		error = APFS_WCALL(am, an, NULL,
+		    apfs_w_setxattr(apfs_wtx_of(am), an->an_id, APFS_DECMPFS_XATTR_NAME,
+		    kbuf, klen, 0));
+	}
+	if (error == 0) {
+		struct apfs_wattr a = { 0 };
+
+		a.set = APFS_WA_FLAGS;
+		a.flags = an->an_ino.bsd_flags | UF_COMPRESSED;
+		error = APFS_WCALL(am, an, NULL,
+		    apfs_w_setattr(apfs_wtx_of(am), an->an_id, &a));
+	}
+	if (error == 0 && vnode_isreg(vp)) {
+		lck_rw_lock_exclusive(&an->an_rwlock);
+		an->an_size = logical;
+		ubc_setsize(vp, (off_t)logical);
+		lck_rw_unlock_exclusive(&an->an_rwlock);
+	}
+	kfree_data(kbuf, klen);
+	return error;
+}
+
+static int
+apfs_unset_dataless_cmpfs_attrs(struct apfs_mount *am, vnode_t vp, struct apfs_node *an)
+{
+	struct apfs_wattr a = { 0 };
+	int error;
+
+	if (apfs_wtx_of(am) == NULL) {
+		return EROFS;
+	}
+	if (!vnode_isreg(vp) && !vnode_isdir(vp)) {
+		return EINVAL;
+	}
+	if (an->an_ino.bsd_flags & UF_COMPRESSED) {
+		a.set = APFS_WA_FLAGS;
+		a.flags = an->an_ino.bsd_flags & ~UF_COMPRESSED;
+		error = APFS_WCALL(am, an, NULL,
+		    apfs_w_setattr(apfs_wtx_of(am), an->an_id, &a));
+		if (error != 0) {
+			return error;
+		}
+	}
+	error = APFS_WCALL(am, an, NULL,
+	    apfs_w_rmxattr(apfs_wtx_of(am), an->an_id, APFS_DECMPFS_XATTR_NAME));
+	if (error == ENOATTR || error == ENOENT) {
+		error = 0;
+	}
+	if (error != 0) {
+		return error;
+	}
+	if (vnode_isreg(vp)) {
+		lck_rw_lock_exclusive(&an->an_rwlock);
+		an->an_size = 0;
+		ubc_setsize(vp, 0);
+		lck_rw_unlock_exclusive(&an->an_rwlock);
+	}
+	return 0;
 }
 
 static int
@@ -478,9 +624,121 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		return error;
 	}
 	case APFS_IOC_MARK_PURGEABLE:
-	case APFS_IOC_MAINTAIN_DIR_STATS:
-		return 0;               /* nothing is purged and no directory stats are kept */
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		if (w == NULL) {
+			return EROFS;
+		}
+		*(uint64_t *)ap->a_data = 0;
+		return 0;
+	case APFS_IOC_MAINTAIN_DIR_STATS: {
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		if (w == NULL) {
+			return EROFS;
+		}
+		if (!vnode_isdir(vp)) {
+			return ENOTDIR;
+		}
+		bool on = *(uint64_t *)ap->a_data != 0;
+		int error;
+
+		a.set = APFS_WA_IFLAGS;
+		if (on) {
+			a.iflags_on = APFS_INODE_MAINTAIN_DIR_STATS;
+		} else {
+			a.iflags_off = APFS_INODE_MAINTAIN_DIR_STATS;
+		}
+		error = APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &a));
+		if (error == 0 && on) {
+			error = APFS_WCALL(am, an, NULL,
+			    apfs_w_dir_stats_init(w, an->an_id,
+			    an->an_ino.nchildren > 0 ? (uint64_t)an->an_ino.nchildren : 0));
+		}
+		if (error == 0) {
+			apfs_wdirty(am, true);
+		}
+		return error;
+	}
+	case APFS_IOC_GET_DIR_STATS: {
+		uint64_t *out = (uint64_t *)ap->a_data;
+		struct apfs_dir_stats stats;
+		int error;
+
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		if (!vnode_isdir(vp)) {
+			return ENOTDIR;
+		}
+		bzero((char *)ap->a_data + 8, 32);
+		apfs_lock_shared(am);
+		error = apfs_dir_stats_get(&am->am_vol, an->an_id, &stats);
+		apfs_unlock_shared(am);
+		if (error == 0) {
+			out[2] = stats.total_size;
+			out[3] = stats.chained_key;
+			out[4] = stats.children;
+		} else if (error != ENOENT) {
+			return error;
+		}
+		return 0;
+	}
+	case APFS_IOC_SET_DATALESS_CMPFS:
+		return apfs_set_dataless_cmpfs_attrs(am, vp, an, ap->a_data);
+	case APFS_IOC_UNSET_DATALESS_CMPFS:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		return apfs_unset_dataless_cmpfs_attrs(am, vp, an);
+	case APFS_IOC_GET_PURGEABLE_FLAGS:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint64_t *)ap->a_data = 0;
+		return 0;
+	case APFS_IOC_GET_PURGEABLE_FLAGS_EXT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 16);
+		return 0;
+	case APFS_IOC_GET_PURGEABLE_STATS:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 48);
+		return 0;
+	case APFS_IOC_UPDATE_PURGENCY:
+	case APFS_IOC_SET_PURGEABLE_EXT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		return w == NULL ? EROFS : 0;
+	case APFS_IOC_REVOKE_CHILDREN:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint64_t *)ap->a_data = 0;
+		return 0;
+	case APFS_IOC_GET_PURGEABLE_STATS_EXT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 232);
+		return 0;
+	case APFS_IOC_QUERY_PURGEABLE_BYTES:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 272);
+		return 0;
 	case APFS_IOC_SET_SYNCROOT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
 		if (!vnode_isdir(vp)) {
 			return ENOTDIR;
 		}
@@ -495,10 +753,22 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		}
 		return APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &a));
 	case APFS_IOC_GET_SYNCROOT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
 		*(uint32_t *)ap->a_data = (an->an_ino.internal_flags & APFS_INODE_IS_SYNC_ROOT) != 0;
 		return 0;
 	case APFS_IOC_PARENT_SYNCROOT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
 		*(uint64_t *)ap->a_data = apfs_parent_syncroot(am, an);
+		return 0;
+	case APFS_IOC_GET_SYNC_ROOT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint64_t *)ap->a_data = apfs_self_or_ancestor_syncroot(am, an, vp);
 		return 0;
 	default:
 		return apfs_graft_ioctl(vp, ap->a_command, ap->a_data, ap->a_context);    /* else ENOTTY */
@@ -525,6 +795,11 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
 	if (VATTR_IS_ACTIVE(vap, va_data_size)) {
 		if (!vnode_isreg(vp)) {
 			return vnode_isdir(vp) ? EISDIR : EINVAL;
+		}
+		error = apfs_materialize_dataless(vp, NAMESPACE_HANDLER_TRUNCATE_OP, -1, -1,
+		    NULL, 0);
+		if (error != 0) {
+			return error;
 		}
 		if (an->an_ino.bsd_flags & UF_COMPRESSED) {
 			return EPERM;
@@ -720,9 +995,9 @@ apfs_vnop_close(__unused struct vnop_close_args *ap)
 }
 
 static int
-apfs_vnop_mmap(__unused struct vnop_mmap_args *ap)
+apfs_vnop_mmap(struct vnop_mmap_args *ap)
 {
-	return 0;
+	return apfs_materialize_dataless(ap->a_vp, NAMESPACE_HANDLER_READ_OP, -1, -1, NULL, 0);
 }
 
 static int
@@ -744,9 +1019,8 @@ apfs_vnop_inactive(struct vnop_inactive_args *ap)
 	if (an->an_orphan) {
 		struct apfs_mount *am = an->an_mount;
 
-		if (vnode_isreg(vp)) {
-			ubc_setsize(vp, 0);
-		}
+		/* vclean() has already flushed and invalidated the pages; do not start a new
+		 * ubc_setsize() invalidate here immediately before ubc_destroy_named(). */
 		apfs_lock_exclusive(am);
 		an->an_orphan = false;
 		if (apfs_wtx_of(am) != NULL && apfs_w_reap(apfs_wtx_of(am), an->an_id) == 0) {

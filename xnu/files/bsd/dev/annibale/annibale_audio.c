@@ -408,5 +408,10 @@ annibale_audio_init(void)
 	annibale_iris_init();
 	mhi_pcie_init();
 	adreno8_init();                   /* boot-arg adreno8=N: the Adreno 830's stepper, on this phone (bsd/dev/adreno8.c) */
+	{
+		extern void hakios_fairplay_init(void);
+
+		hakios_fairplay_init();   /* FairPlay pager (/dev/hakios_fp); off by default, hakios_fp_pager=1 enables */
+	}
 	annibale_outbox_init();            /* boot-arg outbox_mb=N: memory in one piece for kern.annibale.outbox (annibale_threads.c) */
 }

@@ -13,6 +13,7 @@
 #include <sys/content_protection.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
+#include <sys/fsctl.h>
 #include <sys/namei.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
@@ -304,6 +305,52 @@ apfs_unlock_exclusive(struct apfs_mount *am)
 /* a writable mount's plain files read through the cluster layer (apfs_vnops_write.inc) */
 static int apfs_wread(struct vnop_read_args *ap);
 static int apfs_wpagein(struct vnop_pagein_args *ap);
+static void apfs_node_refresh(struct apfs_mount *am, struct apfs_node *an);
+
+/* FileProvider placeholders answer reads/writes only after the namespace resolver has had its say. */
+static int
+apfs_materialize_dataless(vnode_t vp, uint64_t op, int64_t offset, int64_t size,
+    char *name, size_t namelen)
+{
+	struct apfs_node *an = APFS_VP(vp);
+	struct apfs_mount *am = an->an_mount;
+	uint32_t type = 0;
+	int error;
+
+	if (!(an->an_ino.bsd_flags & UF_COMPRESSED)) {
+		return 0;
+	}
+	apfs_lock_shared(am);
+	error = apfs_dataless_type(&am->am_vol, &an->an_ino, &type);
+	apfs_unlock_shared(am);
+	if (error != 0) {
+		return error;
+	}
+	if (type != APFS_DECMPFS_TYPE_DATALESS_FILE &&
+	    type != APFS_DECMPFS_TYPE_DATALESS_PKG) {
+		return 0;
+	}
+	if (vnode_isreg(vp)) {
+		error = vfs_materialize_file(vp, op, offset, size);
+	} else if (vnode_isdir(vp)) {
+		error = vfs_materialize_dir(vp, op, name, namelen);
+	} else {
+		return 0;
+	}
+	if (error != 0) {
+		return error;
+	}
+	apfs_lock_exclusive(am);
+	apfs_node_refresh(am, an);
+	apfs_unlock_exclusive(am);
+	if (vnode_isreg(vp) && !(an->an_ino.bsd_flags & UF_COMPRESSED)) {
+		lck_rw_lock_exclusive(&an->an_rwlock);
+		an->an_size = an->an_ino.size;
+		ubc_setsize(vp, (off_t)an->an_size);
+		lck_rw_unlock_exclusive(&an->an_rwlock);
+	}
+	return 0;
+}
 
 /* ------------------------------------------------------------------ lookup */
 
@@ -331,6 +378,11 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 	}
 	if (cnp->cn_flags & ISDOTDOT) {
 		return apfs_node_vnode(am, dn->an_parent, NULLVP, NULL, ap->a_vpp);
+	}
+	error = apfs_materialize_dataless(dvp, NAMESPACE_HANDLER_LOOKUP_OP, -1, -1,
+	    cnp->cn_nameptr, (size_t)cnp->cn_namelen);
+	if (error != 0) {
+		return error;
 	}
 
 	/*
@@ -727,6 +779,11 @@ apfs_vnop_read(struct vnop_read_args *ap)
 	if (uio_offset(uio) < 0) {
 		return EINVAL;
 	}
+	error = apfs_materialize_dataless(vp, NAMESPACE_HANDLER_READ_OP,
+	    (int64_t)uio_offset(uio), (int64_t)uio_resid(uio), NULL, 0);
+	if (error != 0) {
+		return error;
+	}
 	if (am->am_w != NULL && !(APFS_VP(vp)->an_ino.bsd_flags & UF_COMPRESSED)) {
 		return apfs_wread(ap);
 	}
@@ -776,6 +833,15 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
 
 	if (upl == NULL) {
 		return EINVAL;
+	}
+	error = apfs_materialize_dataless(vp, NAMESPACE_HANDLER_READ_OP, (int64_t)offset,
+	    (int64_t)ap->a_size, NULL, 0);
+	if (error != 0) {
+		if (!(ap->a_flags & UPL_NOCOMMIT)) {
+			ubc_upl_abort_range(upl, upl_offset, (upl_size_t)ap->a_size,
+			    UPL_ABORT_FREE_ON_EMPTY | UPL_ABORT_ERROR);
+		}
+		return error;
 	}
 	if (am->am_w != NULL && !(APFS_VP(vp)->an_ino.bsd_flags & UF_COMPRESSED)) {
 		return apfs_wpagein(ap);
@@ -936,6 +1002,10 @@ apfs_vnop_readdir(struct vnop_readdir_args *ap)
 	}
 	if (!vnode_isdir(vp)) {
 		return ENOTDIR;
+	}
+	error = apfs_materialize_dataless(vp, NAMESPACE_HANDLER_READ_OP, -1, -1, NULL, 0);
+	if (error != 0) {
+		return error;
 	}
 	bzero(&rc, sizeof(rc));
 	rc.rd_am = am;

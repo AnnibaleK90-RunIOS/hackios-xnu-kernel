@@ -107,6 +107,9 @@ struct apfs_wattr {
 };
 int apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wattr *a);
 
+/* Create or refresh the directory's APFS_TYPE_DIR_STATS record. */
+int apfs_w_dir_stats_init(struct apfs_wtx *w, uint64_t id, uint64_t children);
+
 /* A regular file's length: blocks past it freed, or a hole up to it. */
 int apfs_w_truncate(struct apfs_wtx *w, uint64_t id, uint64_t size);
 
