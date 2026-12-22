@@ -293,9 +293,11 @@ AppleSPUTimesync::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	OSDictionary *timesync = OSDictionary::withCapacity(2);
+	OSDictionary *timesync = OSDictionary::withCapacity(4);
 	OSNumber *spu = OSNumber::withNumber((uint64_t)0, 64);
 	OSNumber *ap = OSNumber::withNumber((uint64_t)0, 64);
+	OSNumber *ap_cont = OSNumber::withNumber((uint64_t)0, 64);
+	OSNumber *calendar = OSNumber::withNumber((uint64_t)0, 64);
 	if (timesync != nullptr) {
 		if (spu != nullptr) {
 			timesync->setObject("spu", spu);
@@ -303,11 +305,19 @@ AppleSPUTimesync::start(IOService *provider)
 		if (ap != nullptr) {
 			timesync->setObject("ap", ap);
 		}
+		if (ap_cont != nullptr) {
+			timesync->setObject("ap-cont", ap_cont);
+		}
+		if (calendar != nullptr) {
+			timesync->setObject("calendar", calendar);
+		}
 		setProperty("timesync", timesync);
 		timesync->release();
 	}
 	if (spu != nullptr) spu->release();
 	if (ap != nullptr) ap->release();
+	if (ap_cont != nullptr) ap_cont->release();
+	if (calendar != nullptr) calendar->release();
 	registerService(kIOServiceSynchronous);
 	return true;
 }
