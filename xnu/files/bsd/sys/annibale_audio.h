@@ -37,6 +37,19 @@ struct annibale_audio_volume {
 };
 #define ANNIBALE_AUDIO_SET_VOLUME _IOW('r', 1, struct annibale_audio_volume)
 
+/*
+ * ioctl(ANNIBALE_AUDIO_SET_ROUTE): where the sound is to be heard -- the loudspeaker
+ * (the two amplifiers, the speaker path) or the receiver (the top amplifier through the top
+ * transducer, the bottom one off). It belongs to the route iOS selects: its HAL plug-in sends
+ * the route of the output stream it is writing before the samples.
+ */
+#define ANNIBALE_AUDIO_ROUTE_SPEAKER    0u
+#define ANNIBALE_AUDIO_ROUTE_RECEIVER   1u
+struct annibale_audio_route {
+	uint32_t route;
+};
+#define ANNIBALE_AUDIO_SET_ROUTE _IOW('r', 2, struct annibale_audio_route)
+
 #ifdef KERNEL
 #include <stdbool.h>
 
@@ -49,6 +62,8 @@ typedef uint32_t (*annibale_audio_sink_t)(const int16_t *frames, uint32_t count)
 void annibale_audio_set_sink(const char *name, annibale_audio_sink_t sink);
 /* The volume iOS has set last (ANNIBALE_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool annibale_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
+/* The receiver/loudspeaker route (ANNIBALE_AUDIO_SET_ROUTE), in the smart amplifier driver. */
+bool annibale_audio_amp_set_route(uint32_t route);
 void annibale_audio_init(void);
 void annibale_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void annibale_haptic_init(void);        /* boot-arg hv_haptic=N: annibale's vibration motor, the PMIC's haptics block (bsd/dev/annibale_haptic.c) */

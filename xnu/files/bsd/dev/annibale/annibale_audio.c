@@ -296,6 +296,19 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 {
 	const struct annibale_audio_volume *volume = (const struct annibale_audio_volume *)(const void *)data;
 
+	if (command == ANNIBALE_AUDIO_SET_ROUTE) {
+		const struct annibale_audio_route *route = (const struct annibale_audio_route *)(const void *)data;
+
+		if (route->route != ANNIBALE_AUDIO_ROUTE_SPEAKER && route->route != ANNIBALE_AUDIO_ROUTE_RECEIVER) {
+			return EINVAL;
+		}
+		if (!annibale_audio_amp_set_route(route->route)) {
+			printf("annibale-audio: the route %u could not be set\n", route->route);
+			return EIO;
+		}
+		printf("annibale-audio: the route: %s\n", route->route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? "receiver" : "speaker");
+		return 0;
+	}
 	if (command != ANNIBALE_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
