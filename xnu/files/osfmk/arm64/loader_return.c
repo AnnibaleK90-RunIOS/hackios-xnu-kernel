@@ -40,9 +40,9 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
  * recent part (a ring); room is left for what is appended on the way out (the kernel message
  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
  */
-#define LOADER_LOG_SIZE (1536 * 1024)
+#define LOADER_LOG_SIZE (2048 * 1024)
 #define LOADER_LOG_HEAD (256 * 1024)
-#define LOADER_LOG_RING (1024 * 1024)
+#define LOADER_LOG_RING (1536 * 1024)
 
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
@@ -134,7 +134,6 @@ static uint64_t loader_l2[512] __attribute__((aligned(4096)));
 static uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
 static bool     loader_log_wrapped;
 static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
-static char     loader_log_scratch[LOADER_LOG_RING];
 
 /*
  * Characters come from every processor, and from interrupt handlers on top of whatever was
@@ -487,12 +486,22 @@ loader_log_put_locked(char c)
 	}
 }
 
+static void
+loader_log_reverse(char *p, uint32_t n)
+{
+	for (uint32_t i = 0; i < n / 2u; i++) {
+		char c = p[i];
+		p[i] = p[n - 1u - i];
+		p[n - 1u - i] = c;
+	}
+}
+
 /* Oldest first: the head, a note about what was dropped, then the ring from its oldest character. */
 static void
 loader_log_linearize(void)
 {
-	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
-	uint32_t older = LOADER_LOG_RING - loader_log_ring_at, n = LOADER_LOG_HEAD;
+	static const char note[] = "\n\n[... the middle of the log was dropped ...]\n\n";
+	char *ring = loader_log + LOADER_LOG_HEAD;
 
 	if (loader_log_linear) {
 		return;
@@ -501,12 +510,13 @@ loader_log_linearize(void)
 	if (!loader_log_wrapped) {
 		return;
 	}
-	__builtin_memcpy(loader_log_scratch, loader_log + LOADER_LOG_HEAD + loader_log_ring_at, older);
-	__builtin_memcpy(loader_log_scratch + older, loader_log + LOADER_LOG_HEAD, loader_log_ring_at);
+	if (loader_log_ring_at != 0) {
+		loader_log_reverse(ring, loader_log_ring_at);
+		loader_log_reverse(ring + loader_log_ring_at, LOADER_LOG_RING - loader_log_ring_at);
+		loader_log_reverse(ring, LOADER_LOG_RING);
+	}
 	/* the note takes the place of the oldest characters of the ring */
-	__builtin_memcpy(loader_log + n, note, sizeof(note) - 1);
-	n += sizeof(note) - 1;
-	__builtin_memcpy(loader_log + n, loader_log_scratch + sizeof(note) - 1, LOADER_LOG_RING - (sizeof(note) - 1));
+	__builtin_memcpy(ring, note, sizeof(note) - 1);
 	loader_log_len = LOADER_LOG_HEAD + LOADER_LOG_RING;
 }
 

@@ -1,0 +1,18 @@
+diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
+index c6b87b081d2f..03b9882af6c0 100644
+--- a/pexpert/arm/pe_bootargs.c
++++ b/pexpert/arm/pe_bootargs.c
+@@ -4,9 +4,12 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/boot.h>
+
++/* mkpayload checks the capability before emitting a kernel4k entry. */
++__attribute__((used)) static const char annibale_boot_line_abi[] = "annibale.bootargs.v3:4096";
++
+ char *
+ PE_boot_args(
+ 	void)
+ {
+-	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
++	return arm_boot_command_line((boot_args *)PE_state.bootArgs);
+ }

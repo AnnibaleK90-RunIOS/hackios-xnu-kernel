@@ -373,6 +373,7 @@ static LCK_MTX_DECLARE(lx_queue_lock, &lx_lock_group);
 static struct lx_frame *lx_queue;
 static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */
 static uint64_t lx_queue_dropped;
+static bool lx_sending, lx_draining;
 
 static void
 lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
@@ -381,14 +382,19 @@ lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 		struct lx_frame *frame;
 
 		lck_mtx_lock(&lx_queue_lock);
-		while (lx_queue_in == lx_queue_out) {
+		while (lx_draining || lx_queue_in == lx_queue_out) {
 			lck_mtx_sleep(&lx_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_queue_in, THREAD_UNINT);
 		}
+		lx_sending = true;
 		frame = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */
 		lck_mtx_unlock(&lx_queue_lock);
 		lx_transmit(frame->bytes, frame->length);
 		lck_mtx_lock(&lx_queue_lock);
 		lx_queue_out++;
+		lx_sending = false;
+		if (lx_draining) {
+			thread_wakeup((event_t)&lx_sending);
+		}
 		lck_mtx_unlock(&lx_queue_lock);
 	}
 }
@@ -463,6 +469,19 @@ lx_os_net_link(int up)
 {
 	if (lx_link_attached) {
 		annibale_net_link_state(up != 0);
+		if (!up) {
+			/* net_tx_lock has excluded new frames. Finish the worker's borrowed frame
+			 * before freeing its peer, and discard queued frames for this association. */
+			lck_mtx_lock(&lx_queue_lock);
+			lx_draining = true;
+			while (lx_sending) {
+				lck_mtx_sleep(&lx_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_sending, THREAD_UNINT);
+			}
+			lx_queue_dropped += lx_queue_in - lx_queue_out;
+			lx_queue_out = lx_queue_in;
+			lx_draining = false;
+			lck_mtx_unlock(&lx_queue_lock);
+		}
 	}
 }
 

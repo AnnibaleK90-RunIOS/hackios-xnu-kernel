@@ -188,6 +188,8 @@ struct payload_info {
 	const uint8_t *resident_image;
 	uint64_t resident_image_size;
 	const char *cmdline;
+	uint32_t cmdline_bytes;
+	int extended_cmdline;
 	uint64_t checkpoint;
 	uint64_t forced_base;
 	uint64_t max_mem;               /* "memsize": the window's largest size, if not MAX_MEM_SIZE */
@@ -294,14 +296,20 @@ parse_payload(struct payload_info *pi, int verbose)
 		if (str_eq(e->name, "ramdisk")) {
 			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
 			pi->ramdisk_size = e->size;
-		} else if (str_eq(e->name, "kernel")) {
-			pi->kernel = p + sizeof(*e);
-			pi->kernel_size = e->size;
-		} else if (str_eq(e->name, "cmdline")) {
-			if (!nul_within(text, e->size)) {
+		} else if (str_eq(e->name, "kernel") || str_eq(e->name, "kernel4k")) {
+			if (pi->kernel != NULL) {
 				bad = 1;
 				break;
 			}
+			pi->extended_cmdline = str_eq(e->name, "kernel4k");
+			pi->kernel = p + sizeof(*e);
+			pi->kernel_size = e->size;
+		} else if (str_eq(e->name, "cmdline")) {
+			if (pi->cmdline_bytes || !e->size || text[e->size - 1] || nul_within(text, e->size - 1)) {
+				bad = 1;
+				break;
+			}
+			pi->cmdline_bytes = e->size;
 			pi->cmdline = text;
 		} else if (str_eq(e->name, "physbase")) {
 			if (!nul_within(text, e->size)) {

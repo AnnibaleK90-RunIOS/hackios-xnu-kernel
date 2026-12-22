@@ -82,6 +82,7 @@ struct annibale_sta_ops {
 	void (*heard)(void (*each)(const struct annibale_sta_bss *bss, void *context), void *context);   /* by the last scan */
 	int (*join)(const struct annibale_sta_join *what);
 	int (*leave)(void);
+	bool (*finish_loss)(void);              /* false if the lost peer was already removed */
 	void (*state)(struct annibale_sta_state *state);         /* on any thread; does not sleep */
 	unsigned (*channels)(struct annibale_sta_channel *channels, unsigned most);      /* what the radio may tune to */
 	int (*powersave)(bool on);

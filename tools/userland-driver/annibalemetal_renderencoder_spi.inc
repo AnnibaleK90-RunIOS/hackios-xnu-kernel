@@ -186,14 +186,46 @@ rw_resolve_view(id texture, NSUInteger slice, NSUInteger depthPlane, NSUInteger 
 	}
 	id view = rw_resolve_view(texture, slice, depthPlane, level);
 	[view retain];
+	unsigned bit = 1u << index;
+	if (_directResolveMask & bit) {
+		id attachment = [_attachment[index] retain];
+		[_color[index] release];
+		_color[index] = attachment;
+		_directResolveMask &= ~bit;
+	}
+	[_resolveTo[index] release];
+	_resolveTo[index] = nil;
 	[_resolve[index] release];
-	_resolve[index] = view;
+	_resolve[index] = nil;
 	_resolveLevel[index] = (unsigned)level;
 	_resolveSlice[index] = (unsigned)(depthPlane != 0 ? depthPlane : slice);
-	if (yInvert) {
-		_resolveYInvertMask |= 1u << index;
+	if (view == nil) {
+		_resolveYInvertMask &= ~bit;
+		return;
+	}
+	id attachment = _attachment[index];
+	NSUInteger samples = attachment != nil ? [(id<MTLTexture>)attachment sampleCount] : 0;
+	if (rw_one_sample() && samples > 1) {
+		samples = 1;
+	}
+	if (!yInvert && samples == 1 && [(id<MTLTexture>)view sampleCount] <= 1 &&
+	    [view pixelFormat] == [(id<MTLTexture>)attachment pixelFormat]) {
+		_resolveTo[index] = [texture retain];
+		[view release];
 	} else {
-		_resolveYInvertMask &= ~(1u << index);
+		_resolve[index] = view;
+	}
+	if (yInvert) {
+		_resolveYInvertMask |= bit;
+	} else {
+		_resolveYInvertMask &= ~bit;
+	}
+	if (rw_log_verbose) {
+		static unsigned said_resolve;
+		if (said_resolve++ < 160)
+			rw_print("encoder resolve colour %u texture %p yinvert %d samples %lu copy %d air %d\n",
+				 index, texture, yInvert ? 1 : 0, (unsigned long)samples,
+				 _resolveTo[index] != nil, _resolve[index] != nil);
 	}
 }
 
@@ -739,8 +771,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 	[self recordImportedColorPass:NO];
 	rw_record_resolve_blits(_commandBuffer, _colorCount, _color, _resolveTo, _colorLevel, _colorSlice, _resolveLevel, _resolveSlice);
 	for (unsigned i = 0; i < _colorCount; i++) {
+		id target = _resolveTo[i] != nil ? _resolveTo[i] : _resolve[i];
+		BOOL storedAsColor = NO;
+		for (unsigned j = 0; j < _colorCount; j++) {
+			storedAsColor |= _color[j] == target;
+		}
 		/* Keep the encoder's resolve target through both work recordings. */
-		if (_color[i] != nil) [self recordRotatedColor:_resolveTo[i] ?: _resolve[i] load:NO];
+		if (_color[i] != nil && !storedAsColor) [self recordRotatedColor:target load:NO];
 		[_resolveTo[i] release];
 		_resolveTo[i] = nil;
 	}
@@ -752,6 +789,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)dealloc
 {
 	for (unsigned i = 0; i < 8; i++) {
+		[_attachment[i] release];
 		[_color[i] release];
 		[_resolve[i] release];
 		[_resolveTo[i] release];

@@ -1,6 +1,6 @@
 /* Standalone QMI submission and pending transaction publication under modem_lock. */
 static int
-modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len)
+modem_qmi_send_ex(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len, uint16_t *sent_txn)
 {
 	struct qmi_svc_slot *s = &qmi_slots[slot_idx];
 	uint8_t buf[512];
@@ -28,6 +28,9 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
 	}
 	modem_nas_trace_sent(slot_idx, msg_id, txn, error);
 	if (error == 0) {
+		if (sent_txn != NULL) {
+			*sent_txn = txn;
+		}
 		modem_wds_diag_sent(slot_idx, msg_id);
 		if (slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
 			nas_serving_txn = txn;
@@ -40,4 +43,10 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
 		}
 	}
 	return error;
+}
+
+static int
+modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len)
+{
+	return modem_qmi_send_ex(slot_idx, msg_id, tlvs, tlv_len, NULL);
 }

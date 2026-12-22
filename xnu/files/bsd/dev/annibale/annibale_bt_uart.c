@@ -42,8 +42,9 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
 #define TLMM_PHYS               0x0f100000UL
 #define PIN_FIRST               24
 #define PIN_COUNT               4
-#define PIN_CTL(p)              (tlmm + 0x1000UL * ((p) - PIN_FIRST))
+#define PIN_CTL(p)              (base + 0x1000UL * ((p) - PIN_FIRST))
 #define PIN_FUNC1               (1u << 2)
+#define PIN_PULL_DOWN           1u
 #define PIN_PULL_UP             3u
 #define PIN_EGPIO               (1u << 11)      /* an eGPIO pad: bit 12 hands it to the application processor */
 #define PIN_EGPIO_OURS          (1u << 12)
@@ -128,7 +129,7 @@ static uint8_t rx_buf[BT_UART_RX_BYTES];
 static uint32_t rx_len;
 
 /* uart_config is only called for the ROM probe. Its first TX runs on the boot thread, before IRQ attach. */
-enum rom_tx_point { ROM_BEFORE_TX, ROM_RX_NO_ROOM, ROM_TX_DEADLINE, ROM_TX_POINTS };
+enum rom_tx_point { ROM_RX_START, ROM_BEFORE_TX, ROM_TX_QUEUED, ROM_RX_NO_ROOM, ROM_TX_DEADLINE, ROM_TX_STOPPED, ROM_TX_POINTS };
 static bool trace_next_rom_tx, tracing_rom_tx;
 static struct rom_tx_sample {
 	bool seen;
@@ -140,7 +141,7 @@ static void
 sample_rom_tx(enum rom_tx_point point)
 {
 	struct rom_tx_sample *s = &rom_tx_samples[point];
-	if (!tracing_rom_tx || s->seen) {
+	if ((!tracing_rom_tx && point != ROM_RX_START) || s->seen) {
 		return;
 	}
 	s->seen = true;
@@ -242,28 +243,28 @@ clock_rate(void)
 }
 
 static void
-pins(void)
+pins(vm_offset_t base, bool uart)
 {
-	static const uint32_t config[PIN_COUNT] = {
-		PIN_FUNC1,                      /* 24 CTS */
-		PIN_FUNC1,                      /* 25 RFR */
-		PIN_FUNC1 | PIN_PULL_UP,        /* 26 TX */
-		PIN_FUNC1 | PIN_PULL_UP,        /* 27 RX */
-	};
+	static const uint32_t parked[PIN_COUNT] = { 0, PIN_PULL_DOWN, PIN_PULL_UP, PIN_PULL_DOWN };
+	static const uint32_t active[PIN_COUNT] = { 0, PIN_PULL_DOWN, PIN_PULL_UP, 0 };
 	uint32_t before[PIN_COUNT];
 
 	for (unsigned i = 0; i < PIN_COUNT; i++) {
 		vm_offset_t ctl = PIN_CTL(PIN_FIRST + i);
 
 		before[i] = rd(ctl);
-		wr(ctl, config[i] | ((before[i] & PIN_EGPIO) ? PIN_EGPIO_OURS : 0));
+		uint32_t mode = uart ? PIN_FUNC1 | active[i] : parked[i];
+		wr(ctl, mode | ((before[i] & PIN_EGPIO) ? PIN_EGPIO_OURS : 0));
 	}
 	bt_say("bt: pins: GPIO24-27 %#x %#x %#x %#x -> %#x %#x %#x %#x\n", before[0], before[1], before[2], before[3],
 	    rd(PIN_CTL(24)), rd(PIN_CTL(25)), rd(PIN_CTL(26)), rd(PIN_CTL(27)));
 }
 
-#define SE14_GIC_SPI_ID 0x1cdu
-#define SE14_GIC_INTID  (32u + SE14_GIC_SPI_ID)
+void
+annibale_bt_uart_park(vm_offset_t tlmm_base)
+{
+	pins(tlmm_base + 0x1000UL * PIN_FIRST, false);
+}
 
 bool
 annibale_bt_uart_open(void)
@@ -312,7 +313,7 @@ annibale_bt_uart_open(void)
 		bt_say("bt: stop: clock: s6 branch stays off (%#x)\n", rd(gcc + GCC_QUP2_S6_CBCR));
 		return false;
 	}
-	pins();
+	pins(tlmm, true);
 	return true;
 }
 
@@ -343,6 +344,31 @@ stop_uart_commands(void)
 	stop_command(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
 	if (rd(se + SE_GENI_STATUS) & (GENI_M_ACTIVE | GENI_S_ACTIVE)) {
 		bt_say("bt: stop: UART sequencer still active after cancel and abort\n");
+		return false;
+	}
+	return true;
+}
+
+bool
+annibale_bt_uart_reset(void)
+{
+	if (!stop_uart_commands()) {
+		return false;
+	}
+	pins(tlmm, false);
+	bool reset = mhi_pcie_reset_bt();
+	uint32_t depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
+	uint32_t drained = 0;
+	while (drained < depth && (rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu)) {
+		(void)rd(se + SE_GENI_RX_FIFO);
+		drained++;
+	}
+	rx_len = 0;
+	pins(tlmm, true);
+	bt_say("bt: ROM reset drained %u RX words\n", drained);
+	if (!reset || (rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu) ||
+	    (rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu)) {
+		annibale_bt_uart_status("reset failed");
 		return false;
 	}
 	return true;
@@ -408,6 +434,8 @@ annibale_bt_uart_config(uint32_t oversampling)
 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
 	rx_len = 0;
+	memset(rom_tx_samples, 0, sizeof(rom_tx_samples));
+	sample_rom_tx(ROM_RX_START);
 	trace_next_rom_tx = true;
 	uart_oversampling = oversampling;
 	current_baud = BT_BAUD;
@@ -513,10 +541,11 @@ annibale_bt_uart_irq_clear(void)
 }
 
 /* Polled bring_up() runs without SE14 IRQs; attach SPI 493 only once bt_pump_thread is live. */
+static volatile int uart_irq_attached;
+
 void
 annibale_bt_uart_enable_irq(void)
 {
-	static int irq_attached;
 	extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
 	    void (*handler)(void *context, uint32_t intid), void *context);
 
@@ -526,12 +555,25 @@ annibale_bt_uart_enable_irq(void)
 	wr(se + SE_GENI_M_IRQ_EN, 0);
 	wr(se + SE_GENI_S_IRQ_EN, 0xffffffffu);
 	wr(se + SE_IRQ_EN, rd(se + SE_IRQ_EN) | 0xf);
-	if (!__atomic_exchange_n(&irq_attached, 1, __ATOMIC_ACQ_REL)) {
-		if (gic_v3_spi_attach(SE14_GIC_INTID, false, annibale_bt_uart_isr, NULL) == KERN_SUCCESS) {
-			bt_say("bt: attached to GIC SPI 0x1cd (INTID %u)\n", SE14_GIC_INTID);
-		} else {
-			bt_say("bt: warning: failed to attach to GIC SPI 0x1cd (INTID %u)\n", SE14_GIC_INTID);
-		}
+	if (__atomic_load_n(&uart_irq_attached, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (gic_v3_spi_attach(ANNIBALE_BT_UART_INTID, false, annibale_bt_uart_isr, NULL) == KERN_SUCCESS) {
+		__atomic_store_n(&uart_irq_attached, 1, __ATOMIC_RELEASE);
+		bt_say("bt: attached to GIC SPI %#x (INTID %u)\n", ANNIBALE_BT_UART_SPI_ID, ANNIBALE_BT_UART_INTID);
+	} else {
+		bt_say("bt: warning: failed to attach to GIC SPI %#x (INTID %u); polling continues\n",
+		    ANNIBALE_BT_UART_SPI_ID, ANNIBALE_BT_UART_INTID);
+	}
+}
+
+void
+annibale_bt_uart_unmask_irq(void)
+{
+	extern void gic_v3_spi_unmask(uint32_t intid);
+
+	if (__atomic_load_n(&uart_irq_attached, __ATOMIC_ACQUIRE)) {
+		gic_v3_spi_unmask(ANNIBALE_BT_UART_INTID);
 	}
 }
 
@@ -624,6 +666,7 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
 		}
 		wr(se + SE_GENI_TX_FIFO, word);
 	}
+	sample_rom_tx(ROM_TX_QUEUED);
 	for (int t = 0;; t++) {
 		if (rd(se + SE_GENI_M_IRQ_STATUS) & CMD_DONE) {
 			wr(se + SE_GENI_M_IRQ_CLEAR, CMD_DONE);
@@ -655,20 +698,24 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
 bool
 annibale_bt_uart_write(const uint8_t *data, uint32_t length)
 {
-	static const char *const points[ROM_TX_POINTS] = { "before-tx", "rx-no-room", "tx-deadline" };
+	static const char *const points[ROM_TX_POINTS] = {
+		"rx-start", "before-tx", "tx-queued", "rx-no-room", "tx-deadline", "tx-stopped"
+	};
 
 	if (!trace_next_rom_tx) {
 		return uart_fifo_write(data, length);
 	}
 	trace_next_rom_tx = false;
-	memset(rom_tx_samples, 0, sizeof(rom_tx_samples));
 	tracing_rom_tx = true;
 	sample_rom_tx(ROM_BEFORE_TX);
 	bool sent = uart_fifo_write(data, length);
+	if (!sent) {
+		sample_rom_tx(ROM_TX_STOPPED);
+	}
 	tracing_rom_tx = false;
 	for (unsigned i = 0; i < ROM_TX_POINTS; i++) {
 		const struct rom_tx_sample *s = &rom_tx_samples[i];
-		if (s->seen) {
+		if (s->seen && (!sent || i == ROM_BEFORE_TX)) {
 			bt_say("bt: ROM TX %s ticks=%llu os=%u cts=%u status=%#x tx=%#x rx=%#x mi=%#x si=%#x buffered=%u\n",
 			    points[i], (unsigned long long)s->ticks, uart_oversampling, (s->ios & (1u << 1)) == 0,
 			    s->status, s->tx_fifo, s->rx_fifo, s->m_irq, s->s_irq, s->buffered);

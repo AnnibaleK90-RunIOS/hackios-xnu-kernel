@@ -549,17 +549,44 @@ discard_startup_rx(void)
 	}
 }
 
+static void
+report_rom_events(void)
+{
+	uint32_t have, used = 0, events = 0, vendors = 0, dumps = 0, first_seq = 0, last_seq = 0;
+	const uint8_t *rx = annibale_bt_uart_rx(&have);
+
+	while (have - used >= 3 && rx[used] == H4_EVENT) {
+		const uint8_t *event = rx + used;
+		uint32_t size = 3u + event[2];
+		if (size > have - used) {
+			break;
+		}
+		if (event[1] == 0xff) {
+			vendors++;
+			if (size >= 8 && event[3] == 1 && event[4] == 8) {
+				last_seq = event[5] | (uint32_t)event[6] << 8;
+				if (dumps++ == 0) {
+					first_seq = last_seq;
+				}
+			}
+		}
+		events++;
+		used += size;
+	}
+	bt_say("bt: ROM RX events=%u vendor=%u qca-dump=%u first-seq=%u last-seq=%u unparsed=%u\n",
+	    events, vendors, dumps, first_seq, last_seq, have - used);
+}
+
 /* bt=2: the UART up and the ROM answering, at oversampling 16 (QUP 2.5 and later), else 32 */
 static bool
-rom_answers(void)
+rom_answers(bool before_wlan_firmware)
 {
-	static const uint32_t oversampling[2] = { 16, 32 };
-
-	for (unsigned i = 0; i < 2; i++) {
-		uint8_t ev[64];
-		uint32_t n;
-
-		if (!annibale_bt_uart_config(oversampling[i])) {
+	const unsigned last = before_wlan_firmware ? 2 : 1;
+	for (unsigned attempt = 0; attempt <= last; attempt++) {
+		if (attempt != 0 && before_wlan_firmware && !annibale_bt_uart_reset()) {
+			return false;
+		}
+		if (!annibale_bt_uart_config(attempt == last ? 32 : 16)) {
 			return false;
 		}
 		ms(50);
@@ -568,11 +595,7 @@ rom_answers(void)
 		if (rom_version("from ROM")) {
 			return true;
 		}
-		/* whether anything at all comes back: an HCI Reset is answered by any HCI controller */
-		n = hci_cmd(OP_RESET, NULL, 0, ev, sizeof(ev), 500);
-		if (n) {
-			annibale_bt_hex("HCI Reset answer", ev, n);
-		}
+		report_rom_events();
 		annibale_bt_uart_status("after no version");
 	}
 	bt_say("bt: stop: rom: no version answer at oversampling 16 or 32\n");
@@ -584,9 +607,17 @@ static bool
 select_download_rate(void)
 {
 	uint32_t baud = BT_BAUD;
+	uint32_t steps = 0;
 	uint8_t param = QCA_BAUDRATE_3000000;
 
-	if (!PE_parse_boot_argn("bt_baud", &baud, sizeof(baud)) || baud != BT_BAUD_HIGH) {
+	if (PE_parse_boot_argn("bt_baud", &baud, sizeof(baud)) && baud != BT_BAUD_HIGH) {
+		return true;
+	}
+	if (baud != BT_BAUD_HIGH &&
+	    (PE_parse_boot_argn("bt", &steps, sizeof(steps)) && steps == 4)) {
+		baud = BT_BAUD_HIGH;
+	}
+	if (baud != BT_BAUD_HIGH) {
 		return true;
 	}
 	uint32_t soc = chip.soc;
@@ -614,14 +645,6 @@ bring_up(uint32_t steps)
 	uint32_t n, manufacturer = 0, devices;
 	static const uint8_t logging_off[2] = { 0x14, 0x00 };
 
-	if (!annibale_bt_uart_open() || steps < 2) {
-		bt_say("bt: end after step 1\n");
-		return;
-	}
-	if (!rom_answers() || steps < 3) {
-		bt_say("bt: end after step 2\n");
-		return;
-	}
 	if (!select_download_rate()) {
 		return;
 	}
@@ -691,7 +714,7 @@ bt_thread(void *parameter, __unused wait_result_t result)
 }
 
 void
-annibale_bt_start(void)
+annibale_bt_start(bool before_wlan_firmware)
 {
 	static int bt_started;
 	uint32_t steps = 0, bt_en = 0;
@@ -715,6 +738,12 @@ annibale_bt_start(void)
 		steps = 4;
 	}
 	bt_say("bt: start: steps 1 to %u on SE14\n", steps);
+	if (!annibale_bt_uart_open() || steps < 2 || !rom_answers(before_wlan_firmware) || steps < 3) {
+		if (steps >= 4) {
+			annibale_bt_ios_ended();
+		}
+		return;
+	}
 	kern_return_t error = kernel_thread_start(bt_thread, (void *)(uintptr_t)steps, &thread);
 	if (error == KERN_SUCCESS) {
 		thread_deallocate(thread);

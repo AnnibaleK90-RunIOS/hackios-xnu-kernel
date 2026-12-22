@@ -38,7 +38,8 @@
         modem_loc_handle_rx(0x04u, 0u, 0x002bu, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
         modem_loc_handle_rx(0x04u, 0u, 0x002cu, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
 
-        char loc_st[128] = { 0 };
+        char loc_st[256] = { 0 };
         modem_format_loc_status(loc_st, sizeof(loc_st), reg_ok, true);
-        assert(strcmp(loc_st, "dms_mode=3 dms_err=58 uim_card=1 uim_err=0 loc_reg=1 loc_fb=1 loc_err=0 loc_rev=3 loc_sv=6 loc_eng=1 loc_fix=1") == 0);
+        assert(strcmp(loc_st, "dms_mode=3 dms_err=58 uim_card=1 uim_err=0 loc_reg=1 loc_fb=1 loc_err=0 loc_rev=3 loc_sv=6 loc_eng=1 loc_fix=1 "
+            "gnss_meas=0 gnss_sig=0 gnss_used=0 gnss_cn0_max=0 gnss_cn0_top4=0 gnss_seq=0") == 0);
     }

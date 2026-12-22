@@ -54,6 +54,7 @@ static bool sta_on;                             /* the radio's power, as last as
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_join, asked_leave;
+static int pending_loss;
 static unsigned asked_awdl;
 
 /* Coalesce a burst of IPv6 output into one request. Scans, a join and
@@ -63,7 +64,7 @@ annibale_sta_awdl_wake(void)
 {
 	lck_mtx_lock(&sta_lock);
 	if (sta_on && sta_ops && sta_ops->awdl_listen && !asked_awdl &&
-	    !asked_power && !asked_join && !asked_leave) {
+	    !pending_loss && !asked_power && !asked_join && !asked_leave) {
 		asked_awdl = 2437;
 		thread_wakeup((event_t)&sta_ops);
 	}
@@ -87,7 +88,7 @@ bool
 lx_os_awdl_yield(void)
 {
 	lck_mtx_lock(&sta_lock);
-	bool yield = !sta_ops || !sta_on || asked_power || asked_leave || asked_join || asked_scans_count;
+	bool yield = !sta_ops || !sta_on || pending_loss || asked_power || asked_leave || asked_join || asked_scans_count;
 	lck_mtx_unlock(&sta_lock);
 	return yield || !AnnibaleAWDLRequested();
 }
@@ -110,7 +111,7 @@ awdl_listen_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unus
 	lck_mtx_lock(&sta_lock);
 	if (!sta_on || sta_ops == NULL || sta_ops->awdl_listen == NULL) {
 		error = ENXIO;
-	} else if (asked_awdl || sta_calls || asked_power || asked_join || asked_leave || asked_scans_count) {
+	} else if (asked_awdl || sta_calls || pending_loss || asked_power || asked_join || asked_leave || asked_scans_count) {
 		error = EBUSY;
 	} else {
 		asked_awdl = (unsigned)frequency;
@@ -210,12 +211,13 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		const struct annibale_sta_ops *ops;
 		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
+		int loss = 0;
 		unsigned awdl = 0;
 		bool scheduled = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scans_count || asked_awdl)) {
+		while (sta_ops == NULL || !(pending_loss || asked_power || asked_leave || asked_join || asked_scans_count || asked_awdl)) {
 			if (sta_ops != NULL && !standing_checked && standing.ssid_length == 0 && !asked_join) {
 				lck_mtx_unlock(&sta_lock);
 				vfs_context_t ctx = vfs_context_kernel();
@@ -260,11 +262,14 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		}
 		ops = sta_ops;
 		/* one thing at a time, in the order that makes sense when several wait */
-		if (asked_power || asked_leave || asked_join) {
+		if (pending_loss || asked_power || asked_leave || asked_join) {
 			asked_awdl = 0;
 			next_dwell = 0;
 		}
-		if (asked_power) {
+		if (pending_loss) {
+			loss = pending_loss;
+			pending_loss = 0;
+		} else if (asked_power) {
 			power = true;
 			power_on = asked_power_on;
 			asked_power = false;
@@ -288,7 +293,11 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
 
-		if (power) {
+		if (loss) {
+			if (ops->finish_loss == NULL || ops->finish_loss()) {
+				annibale_apple80211_event(ANNIBALE_STA_LINK, loss);
+			}
+		} else if (power) {
 			struct annibale_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 			bool was_joined = false;
 
@@ -401,6 +410,7 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
+		pending_loss = 0;
 		asked_awdl = 0;
 		asked_power = asked_join = asked_leave = false;
 		asked_scans_count = 0;
@@ -446,7 +456,12 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 void
 annibale_sta_lost(int error)
 {
-	annibale_apple80211_event(ANNIBALE_STA_LINK, error != 0 ? error : ECONNRESET);
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops != NULL) {
+		pending_loss = error != 0 ? error : ECONNRESET;
+		thread_wakeup((event_t)&sta_ops);
+	}
+	lck_mtx_unlock(&sta_lock);
 }
 
 /* ---- who wants a network ------------------------------------------------------------------------------- */
@@ -469,7 +484,7 @@ annibale_sta_busy(void)
 	bool busy;
 
 	lck_mtx_lock(&sta_lock);
-	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scans_count || asked_awdl);
+	busy = sta_ops != NULL && (sta_calls || pending_loss || asked_power || asked_leave || asked_join || asked_scans_count || asked_awdl);
 	lck_mtx_unlock(&sta_lock);
 	return busy;
 }

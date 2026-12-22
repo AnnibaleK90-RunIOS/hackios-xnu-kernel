@@ -1,9 +1,30 @@
 #include "annibalemetal_g31_trace.inc"
 #include "annibalemetal_g32_probe.inc"
 
+static BOOL
+rw_same_texture(id first, id second)
+{
+	if (first == second) return first != nil;
+	if (![first isKindOfClass:[AnnibaleMetalTexture class]] ||
+	    ![second isKindOfClass:[AnnibaleMetalTexture class]])
+		return NO;
+	struct rwa_texture *a = [(AnnibaleMetalTexture *)first mesaTexture];
+	struct rwa_texture *b = [(AnnibaleMetalTexture *)second mesaTexture];
+	return a != NULL && a == b;
+}
+
+static BOOL
+rw_texture_has_iosurface(id texture)
+{
+	SEL selector = sel_registerName("iosurface");
+	return texture != nil && [texture respondsToSelector:selector] &&
+	       ((void *(*)(id, SEL))objc_msgSend)(texture, selector) != NULL;
+}
+
 @implementation AnnibaleMetalRenderEncoder {
 	AnnibaleMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	AnnibaleMetalRenderPipeline *_pipeline;
+	id _attachment[8];
 	id _color[8];
 	unsigned _colorCount;
 	uint8_t _loadAction[8];
@@ -33,6 +54,7 @@
 	BOOL _viewportTransformEnabled;
 	unsigned _primitiveRestartMode;
 	unsigned _resolveYInvertMask;
+	unsigned _outputYInvertMask;
 	BOOL _passOpenGLModeEnabled;
 	BOOL _pointCoordYFlipEnabled;
 	float _alphaTestReference;
@@ -47,6 +69,7 @@
 	unsigned _vertexBufferCount, _fragmentBufferCount;
 	unsigned _fragmentTextureCount, _fragmentSamplerCount, _vertexTextureCount, _vertexSamplerCount;
 	BOOL _ended, _complained, _importedColorPassBegun;
+	unsigned _directResolveMask;
 }
 
 - (instancetype)initWithAnnibaleCommandBuffer:(AnnibaleMetalCommandBuffer *)commandBuffer
@@ -87,33 +110,54 @@
 					 (unsigned)[texture width], (unsigned)[texture height], i);
 			}
 		}
-		_color[i] = rw_attachment_view(texture, [attachment level], [attachment slice]);
+		BOOL yInvert = rw_descriptor_bool(attachment, "yInvert", NO);
+		if (yInvert) _resolveYInvertMask |= 1u << i;
+		if (yInvert && rw_texture_has_iosurface(texture)) _outputYInvertMask |= 1u << i;
+		_attachment[i] = rw_attachment_view(texture, [attachment level], [attachment slice]);
+		_color[i] = _attachment[i];
 		_colorCount = i + 1;
 		_colorLevel[i] = (unsigned)[attachment level];
 		_colorSlice[i] = (unsigned)[attachment slice];
-		_resolve[i] = [attachment resolveTexture];
+		id resolveTexture = [attachment resolveTexture];
 		NSUInteger store = [attachment storeAction];
-		if (_resolve[i] != nil && rw_one_sample() && [texture sampleCount] > 1) {
-			_color[i] = rw_attachment_view(_resolve[i], [attachment resolveLevel],
-						       [attachment resolveSlice]);
-			_resolve[i] = nil;
-		} else if (store == MTLStoreActionMultisampleResolve || store == MTLStoreActionStoreAndMultisampleResolve) {
-			if (_resolve[i] != nil) {
-				if ([texture sampleCount] <= 1 && [(id<MTLTexture>)_resolve[i] sampleCount] <= 1 &&
-				    [_resolve[i] pixelFormat] == [texture pixelFormat]) {
-					_resolveTo[i] = [_resolve[i] retain];
-					_resolveLevel[i] = (unsigned)[attachment resolveLevel];
-					_resolveSlice[i] = (unsigned)[attachment resolveSlice];
-					_resolve[i] = nil;
-				}
+		if (resolveTexture != nil) {
+			_resolveLevel[i] = (unsigned)[attachment resolveLevel];
+			_resolveSlice[i] = (unsigned)[attachment resolveSlice];
+			id resolveView = rw_attachment_view(resolveTexture, _resolveLevel[i],
+							   _resolveSlice[i]);
+			BOOL singleSample = [texture sampleCount] <= 1 || rw_one_sample();
+			if (!yInvert && rw_one_sample() && [texture sampleCount] > 1) {
+				_color[i] = resolveView;
+				_directResolveMask |= 1u << i;
+			} else if (!yInvert &&
+				   (store == MTLStoreActionMultisampleResolve ||
+				    store == MTLStoreActionStoreAndMultisampleResolve) &&
+				   singleSample && [(id<MTLTexture>)resolveTexture sampleCount] <= 1 &&
+				   [resolveTexture pixelFormat] == [texture pixelFormat]) {
+				_resolveTo[i] = [resolveTexture retain];
 			} else {
-				rw_print("colour attachment %u asks for storeAction %lu with no "
-				    "resolveTexture: attachment stored without resolve\n",
-				    i, (unsigned long)store);
+				_resolve[i] = resolveView;
 			}
+		} else if (store == MTLStoreActionMultisampleResolve ||
+			   store == MTLStoreActionStoreAndMultisampleResolve) {
+			rw_print("colour attachment %u asks for storeAction %lu with no "
+			    "resolveTexture: attachment stored without resolve\n",
+			    i, (unsigned long)store);
 		}
+		[_attachment[i] retain];
 		[_color[i] retain];
 		[_resolve[i] retain];
+		if (rw_log_verbose) {
+			static unsigned said_resolve;
+			if (said_resolve++ < 160)
+				rw_print("resolve setup colour %u texture %p %ux%u samples %lu store %lu "
+					 "yinvert %d resolve %p %ux%u direct %d copy %d air %d\n",
+					 i, texture, (unsigned)[texture width], (unsigned)[texture height],
+					 (unsigned long)[texture sampleCount], (unsigned long)store, yInvert ? 1 : 0,
+					 resolveTexture, resolveTexture != nil ? (unsigned)[(id<MTLTexture>)resolveTexture width] : 0u,
+					 resolveTexture != nil ? (unsigned)[(id<MTLTexture>)resolveTexture height] : 0u,
+					 (_directResolveMask >> i) & 1u, _resolveTo[i] != nil, _resolve[i] != nil);
+		}
 		_loadAction[i] = (uint8_t)[attachment loadAction];
 		if ([attachment loadAction] == MTLLoadActionDontCare) _discards |= 1u << i;
 		if ([attachment loadAction] == MTLLoadActionClear) {
@@ -409,11 +453,10 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	if (_ended) return;
 	unsigned resolveMask = 0;
 	if (ending && !_importedColorPassBegun) {
-		/* A pass without a draw still resolves the multisample attachment at its end. */
+		/* A pass without a draw still resolves a distinct attachment. */
 		for (unsigned i = 0; i < _colorCount; i++) {
-			AnnibaleMetalTexture *resolve = _resolve[i];
-			if (_color[i] != nil && [resolve isKindOfClass:[AnnibaleMetalTexture class]] &&
-			    [resolve annibaleRotationStorage])
+			if (_color[i] != nil && _resolve[i] != nil &&
+			    !rw_same_texture(_color[i], _resolve[i]))
 				resolveMask |= 1u << i;
 		}
 	}
@@ -499,7 +542,9 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
 		work->color[i] = _color[i];
-		work->resolve[i] = _resolve[i];
+		if (_resolve[i] != nil && !rw_same_texture(_color[i], _resolve[i])) {
+			work->resolve[i] = _resolve[i];
+		}
 	}
 	work->depth = _depth;
 	work->stencil = _stencil;
@@ -525,6 +570,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->viewportTransformEnabled = _viewportTransformEnabled;
 	work->primitiveRestartMode = _primitiveRestartMode;
 	work->resolveYInvertMask = _resolveYInvertMask;
+	work->outputYInvertMask = _outputYInvertMask;
 	work->passOpenGLModeEnabled = _passOpenGLModeEnabled;
 	work->pointCoordYFlipEnabled = _pointCoordYFlipEnabled;
 	work->alphaTestReference = _alphaTestReference;

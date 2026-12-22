@@ -10,6 +10,7 @@
 static FILE *rw_console;
 static bool rw_log_verbose;
 static bool rw_say_pace;
+static void rw_runtime_env(void);
 
 static bool
 rw_env_flag_enabled(const char *name)
@@ -98,6 +99,7 @@ rw_console_write(void *cookie, const char *bytes, int count)
 __attribute__((constructor)) static void
 rw_console_init(void)
 {
+	rw_runtime_env();
 	rw_console_refresh_env();
 	FILE *prefixed = funopen(NULL, NULL, rw_console_write, NULL, NULL);
 

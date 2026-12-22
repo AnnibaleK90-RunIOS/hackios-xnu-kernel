@@ -278,8 +278,9 @@ static int sysctl_cellular_sim_state = 0;
 static int sysctl_cellular_rsrp = -140;
 static char sysctl_cellular_rat[16] = "None";
 static char sysctl_cellular_operator[32] = "";
-static char sysctl_modem_loc_status[192] =
-    "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255";
+static char sysctl_modem_loc_status[256] =
+    "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255 "
+    "gnss_meas=0 gnss_sig=0 gnss_used=0 gnss_cn0_max=0 gnss_cn0_top4=0 gnss_seq=0";
 
 SYSCTL_INT(_kern_annibale, OID_AUTO, modem_state, CTLFLAG_RD | CTLFLAG_LOCKED,
     &sysctl_modem_state, 0, "SM8750 MPSS modem state (0=off..6=data_connected)");
@@ -755,6 +756,7 @@ mpss_glink_poll_rx(void)
 /* ---- QMI Client State Machine (UIM, DMS, NAS, WDS, Voice, WMS) ------------------------------------- */
 
 #include "annibale_modem_send.inc"
+#include "annibale_modem_loc_proxy.inc"
 #include "annibale_modem_nas.inc"
 #include "annibale_modem_wds_route.inc"
 #include "annibale_modem_poll.inc"
@@ -890,29 +892,9 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		}
 		break;
 	case SLOT_LOC: {
-		bool rev_done = false, retry_min = false;
-		modem_loc_handle_rx(qmi_flags, txn_id, msg_id, tlvs, tlv_len, &rev_done, &loc_reg_ok, &retry_min);
-		if (rev_done) {
-			loc_rev_done = true;
-		}
-		if (loc_rev_done && !loc_reg_sent) {
-			/* The event mask, then who registers: clientStrId "gps" and clientType 1. Without the
-			 * two the engine refuses the registration (error 48, then 3). */
-			static const uint8_t loc_reg_tlvs[] = { 0x01, 0x08, 0x00, 0x87, 0x01, 0, 0, 0, 0, 0, 0,
-				0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
-			loc_reg_sent = true;
-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, loc_reg_tlvs, sizeof(loc_reg_tlvs)) == 0) {
-				printf("annibale-modem: QMI LOC REG_EVENTS mask=0x187\n");
-			}
-		}
-		if (retry_min && !loc_min_retried) {
-			static const uint8_t min_tlvs[] = { 0x01, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0,
-				0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
-			loc_min_retried = true;
-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, min_tlvs, sizeof(min_tlvs)) == 0) {
-				printf("annibale-modem: QMI LOC fallback REG_EVENTS mask=0x01\n");
-			}
-		}
+		bool current = qmi_slots[SLOT_LOC].online && from_node == qmi_slots[SLOT_LOC].node &&
+		    from_port == qmi_slots[SLOT_LOC].port && (size_t)7 + tlv_len == size;
+		annibale_loc_slot_rx(current, qmi_flags, txn_id, msg_id, tlvs, tlv_len);
 		break;
 	}
 	}
@@ -1146,6 +1128,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 			annibale_qrtr_fresh();
 			annibale_ipa_modem_step();
 			annibale_bb_poll();
+			annibale_pds_worker_step();
 			annibale_tftp_poll(mpss_glink_poll_rx);
 		}
 		if (modem_wds_manual_arg == 1) {

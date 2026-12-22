@@ -18,7 +18,7 @@
  * new image. Its launchd plist's EnvironmentVariables are already set by then and are overridden by
  * these. The +load methods run before this; only the ANNIBALE_DIAG address line there reads one.
  */
-__attribute__((constructor)) static void
+static void
 rw_runtime_env(void)
 {
 	char value[4096], *rest;

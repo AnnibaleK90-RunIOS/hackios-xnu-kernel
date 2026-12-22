@@ -54,6 +54,8 @@ struct boot_video {
  * picks up whatever the previous boot left at the kernel's offsets.
  */
 #define BOOT_LINE_LENGTH 1024
+#define BOOT_LINE_EXTENDED 4096
+#define BOOT_LINE_RESERVED 174 /* longest loader prefix and suffix, see mkpayload.py */
 
 struct boot_args {
 	uint16_t revision;
@@ -69,7 +71,9 @@ struct boot_args {
 	char commandLine[BOOT_LINE_LENGTH];
 	uint64_t bootFlags;
 	uint64_t memSizeActual;
+	char extendedCommandLine[BOOT_LINE_EXTENDED];
 };
+_Static_assert(sizeof(struct boot_args) <= PAGE_SIZE_MAX, "boot arguments must fit their page");
 
 #define MH_MAGIC_64      0xFEEDFACFu
 #define LC_SEGMENT_64    0x19

@@ -71,6 +71,7 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
 	BOOL viewportTransformEnabled;
 	unsigned primitiveRestartMode;
 	unsigned resolveYInvertMask;
+	unsigned outputYInvertMask;
 	BOOL passOpenGLModeEnabled;
 	BOOL pointCoordYFlipEnabled;
 	float alphaTestReference;

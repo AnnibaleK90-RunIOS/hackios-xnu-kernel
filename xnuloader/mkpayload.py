@@ -40,12 +40,14 @@ kernel=/ramdisk= items plus flags build unchanged.
 import argparse, hashlib, os, struct, sys
 from pathlib import Path
 
-# The kernel's boot_args command line is BOOT_LINE_LENGTH (1024) bytes with its NUL. The loader
+# Revision 3 appends a 4096-byte line after the legacy boot_args fields. The loader
 # (loader_05_layout_run_kernel.inc) writes at most these words of its own around the payload's and
 # drops whatever does not fit.
 LOADER_WORDS = ("debug=0x8 serial=3 cpus=1 rootdev=md0 hv_wdt_pet=1 ufs_shared_pa=0x0000000000000000 "
                 "battery_shared_pa=0x0000000000000000 lowdma=0x0000000000000000 lowdma_mb=128  autounlock=1")
-CMDLINE_MAX = 1024 - 1 - len(LOADER_WORDS)
+LEGACY_MAX = 1024 - 1 - len(LOADER_WORDS)
+CMDLINE_MAX = 4096 - 1 - len(LOADER_WORDS)
+EXTENDED_ABI = b'annibale.bootargs.v3:4096'
 
 FLAG_OWNED = ('cmdline', 'physbase', 'rdres', 'rdfile', 'usb', 'checkpoint', 'memsize', 'identity')
 
@@ -85,6 +87,8 @@ for item in args.items:
         sys.exit(f'item: name {name!r} must be 1..15 ASCII bytes without NUL '
                  f'(struct.pack truncates char name[16] at 16 bytes silently; the loader '
                  f'matches names with strcmp and stops at a NUL)')
+    if name == 'kernel4k':
+        sys.exit('kernel4k is selected automatically from kernel= and the command line')
     if name in FLAG_OWNED:
         sys.exit(f'item: {name} comes from the --{name} flag; refuse an unvalidated second entry point')
     if name in inputs:
@@ -146,7 +150,18 @@ if args.exact_cmd:
 
 # Entry names as they will serialize; --forbid-entry checks items and flags
 # uniformly, so approval-scope rules never depend on which option supplied one.
+cmdline = args.cmdline
+if factory_mac is not None:
+    cmdline = cmdline.removesuffix('wifi_mac=@factory') + 'wifi_mac=' + factory_mac
+line_bytes = len(cmdline.encode())
+extended = line_bytes > LEGACY_MAX
+limit = CMDLINE_MAX if EXTENDED_ABI in blobs.get('kernel', b'') else LEGACY_MAX
+if line_bytes > limit:
+    sys.exit(f'cmdline is {line_bytes} bytes; with the loader\'s own arguments the kernel takes {limit}')
+# Old loaders skip unknown entries and stay in Fastboot when the kernel is absent.
 entries = list(inputs)
+if extended:
+    entries.append('kernel4k')
 for name, present in (('cmdline', args.cmdline), ('physbase', args.physbase),
                       ('rdres', args.rdres), ('rdfile', args.rdfile),
                       ('usb', args.usb), ('checkpoint', args.checkpoint), ('memsize', args.memsize),
@@ -165,14 +180,8 @@ def add(name, data):
     body += struct.pack('<16sII', name.encode(), len(data), 0) + data + b'\0' * (-len(data) % 16)
 
 for name in inputs:
-    add(name, blobs[name])
-if args.cmdline:
-    cmdline = args.cmdline
-    if factory_mac is not None:
-        cmdline = cmdline.removesuffix('wifi_mac=@factory') + 'wifi_mac=' + factory_mac
-    if len(cmdline.encode()) > CMDLINE_MAX:
-        sys.exit(f'cmdline is {len(cmdline.encode())} bytes; with the loader\'s own arguments the kernel '
-                 f'takes {CMDLINE_MAX}')
+    add('kernel4k' if extended and name == 'kernel' else name, blobs[name])
+if cmdline:
     add('cmdline', cmdline.encode() + b'\0')
 if args.physbase:
     add('physbase', args.physbase.lower().replace('0x', '').encode() + b'\0')

@@ -66,6 +66,8 @@
 #define BBQ_CTL_SYNC            0x0027u
 #define BBQ_SERVICE_NAS         0x03u
 #define BBQ_SERVICE_WDS         0x01u
+#define BBQ_SERVICE_PDS         0x06u
+#define BBQ_SERVICE_LOC         0x10u
 #define BBQ_SERVICE_QOS         0x04u
 #define BBQ_QOS_BIND_DATA_PORT  0x002bu
 #define BBQ_WDS_STOP_NETWORK    0x0021u
@@ -278,8 +280,11 @@ struct bbq_client {
 	uint8_t state, channel, service, cid;
 	uint8_t private_service;
 	uint8_t subscription;                   /* NAS subscription this client bound to (0 primary, 1 secondary) */
+	uint8_t pds_proxy;
+	uint8_t pds_service, pds_force_off, pds_auto, pds_mode, pds_timeout;
+	uint32_t pds_events, pds_interval_ms, pds_accuracy;
 	uint32_t node, port;
-	uint64_t generation, server_generation;
+	uint64_t generation, server_generation, owner;
 	/* WDS session tracking for this client's PDN (task-9 step 2, NX qmux state model). Zeroed at alloc. */
 	uint8_t wds_mux_id, wds_pending_mux, wds_ip_ver, wds_pending_ip_ver, wds_up, wds_start_ip_ver;
 	uint8_t wds_bind_pending, wds_ipfam_pending, wds_start_pending, wds_stop_pending, wds_runtime_pending;
@@ -295,6 +300,7 @@ struct bbq_bridge {
 	struct bbq_mux mux[BBQ_MUX_SERVICES];
 	uint8_t last_cid[BBQ_CHANNELS][256];
 	bbq_find_server_t find_server;
+	bbq_find_server_t find_loc;
 	void *context;
 	uint64_t next_generation;
 	uint32_t dropped, ctl_accepted, private_requests, last_ctl;
@@ -310,6 +316,7 @@ enum bbq_action {
 	BBQ_REPLY,      /* `out` holds `len` bytes: one QMUX frame for `channel` */
 	BBQ_FORWARD,    /* SDU at offset BBQ_HDR in the input frame, or `out` when rewritten */
 	BBQ_PRIVATE,    /* a request of `len` bytes at frame + BBQ_HDR to a private service */
+	BBQ_PDS,        /* a request of `len` bytes at frame + BBQ_HDR to the PDS-to-LOC proxy */
 };
 
 struct bbq_result {
@@ -566,7 +573,7 @@ bbq_release(struct bbq_bridge *b, unsigned slot)
 {
 	struct bbq_client *c = &b->client[slot];
 	bbq_mux_forget(b, slot);
-	c->state = c->private_service ? BBQ_FREE : BBQ_CLOSING;
+	c->state = c->private_service || c->pds_proxy ? BBQ_FREE : BBQ_CLOSING;
 }
 
 /* The next client whose QRTR port has to be closed, or -1. The caller closes the port, then calls bbq_slot_free(). */
@@ -605,6 +612,7 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 	case BBQ_CTL_GET_CLIENT_ID: {
 		uint32_t service, node = 0, port = 0;
 		uint64_t generation = 0;
+		int proxy = 0;
 		uint8_t info[2];
 		int slot;
 
@@ -615,7 +623,13 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 		}
 		service = v[0];
 		r.service = (uint8_t)service;
-		if (service == 0 || (!bbq_private_service(service) &&
+		if (service == BBQ_SERVICE_PDS && b->find_server != BBQ_NULL &&
+		    (generation = b->find_server(b->context, service, &node, &port)) != 0) {
+			proxy = 0;
+		} else if (service == BBQ_SERVICE_PDS && b->find_loc != BBQ_NULL &&
+		    (generation = b->find_loc(b->context, BBQ_SERVICE_LOC, &node, &port)) != 0) {
+			proxy = 1;
+		} else if (service == 0 || (!bbq_private_service(service) &&
 		    (b->find_server == BBQ_NULL || (generation = b->find_server(b->context, service, &node, &port)) == 0))) {
 			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_INVALID_SERVICE_TYPE, 0, BBQ_NULL, 0);
 			break;
@@ -625,6 +639,7 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
 			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_CLIENT_IDS_EXHAUSTED, 0, BBQ_NULL, 0);
 			break;
 		}
+		b->client[slot].pds_proxy = (uint8_t)proxy;
 		info[0] = (uint8_t)service;
 		info[1] = b->client[slot].cid;
 		r.slot = slot;
@@ -826,6 +841,10 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 	if (b->client[slot].private_service) {
 		b->private_requests++;
 		r.action = BBQ_PRIVATE;
+		return r;
+	}
+	if (b->client[slot].pds_proxy) {
+		r.action = BBQ_PDS;
 		return r;
 	}
 	if (service == BBQ_SERVICE_UIM && r.message == BBQ_UIM_MAP_PROVISIONING_SESSION_TO_SLOT) {
@@ -1043,6 +1062,14 @@ static inline int
 bbq_client_current(const struct bbq_bridge *b, const struct bbq_client *c)
 {
 	uint32_t node, port;
+	if (c->state == BBQ_OPEN && c->pds_proxy) {
+		if (c->private_service || c->server_generation == 0 || b->find_server == BBQ_NULL || b->find_loc == BBQ_NULL ||
+		    b->find_server(b->context, BBQ_SERVICE_PDS, &node, &port) != 0) {
+			return 0;
+		}
+		return b->find_loc(b->context, BBQ_SERVICE_LOC, &node, &port) == c->server_generation &&
+		    node == c->node && port == c->port;
+	}
 	return c->state == BBQ_OPEN && !c->private_service && c->server_generation != 0 && b->find_server != BBQ_NULL &&
 	    b->find_server(b->context, c->service, &node, &port) == c->server_generation &&
 	    node == c->node && port == c->port;

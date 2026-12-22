@@ -605,6 +605,9 @@ static struct {
 	uint16_t gwp, gws;                      /* GW provisioning session indices, 0xffff unassigned */
 	uint32_t loc_rev, loc_fix;
 	int32_t  loc_eng;
+	uint8_t  gnss_meas, gnss_signal, gnss_used;
+	uint16_t gnss_cn0_max, gnss_cn0_top4;
+	uint32_t gnss_seq;
 } modem_loc_diag = {
 	.dms_mode = 0xffu, .uim_card = 0xffu, .uim_err = 0xffu, .loc_eng = -1, .loc_fix = 0xffu,
 	.gwp = 0xffffu, .gws = 0xffffu,
@@ -614,13 +617,16 @@ static void
 modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb)
 {
 	snprintf(out, cap,
-	    "dms_mode=%u dms_err=%u uim_card=%u uim_err=%u loc_reg=%u loc_fb=%u loc_err=%u loc_rev=%u loc_sv=%u loc_eng=%d loc_fix=%u gwp=%u gws=%u",
+	    "dms_mode=%u dms_err=%u uim_card=%u uim_err=%u loc_reg=%u loc_fb=%u loc_err=%u loc_rev=%u loc_sv=%u loc_eng=%d loc_fix=%u gwp=%u gws=%u "
+	    "gnss_meas=%u gnss_sig=%u gnss_used=%u gnss_cn0_max=%u gnss_cn0_top4=%u gnss_seq=%u",
 	    modem_loc_diag.dms_mode, modem_loc_diag.dms_err,
 	    modem_loc_diag.uim_card, modem_loc_diag.uim_err,
 	    loc_reg ? 1u : 0u, loc_fb ? 1u : 0u, modem_loc_diag.loc_err,
 	    modem_loc_diag.loc_rev, modem_loc_diag.loc_sv, modem_loc_diag.loc_eng, modem_loc_diag.loc_fix,
 	    modem_loc_diag.gw_known ? modem_loc_diag.gwp : 0xffffu,
-	    modem_loc_diag.gw_known ? modem_loc_diag.gws : 0xffffu);
+	    modem_loc_diag.gw_known ? modem_loc_diag.gws : 0xffffu,
+	    modem_loc_diag.gnss_meas, modem_loc_diag.gnss_signal, modem_loc_diag.gnss_used,
+	    modem_loc_diag.gnss_cn0_max, modem_loc_diag.gnss_cn0_top4, modem_loc_diag.gnss_seq);
 }
 
 static bool
@@ -802,6 +808,7 @@ modem_loc_handle_rx(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const u
 		if (v_tech != NULL && l_tech >= 4u) memcpy(&tech, v_tech, 4u);
 		if (v_fix != NULL && l_fix >= 4u) memcpy(&fix_cnt, v_fix, 4u);
 		if (v_sv != NULL && l_sv >= 1u) sv_used = v_sv[0];
+		modem_loc_diag.gnss_used = sv_used;
 		/* Privacy contract: never log raw latitude/longitude coordinates. */
 		printf("annibale-modem: QMI LOC pos_ind status=%u sid=%u has_latlon=%d tech=%#x fixes=%u sv_used=%u\n",
 		    st, sid, (v_lat != NULL && l_lat == 8u && v_lon != NULL && l_lon == 8u) ? 1 : 0,

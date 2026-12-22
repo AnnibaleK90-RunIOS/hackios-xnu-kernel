@@ -28,10 +28,16 @@ static struct { uint32_t soc; uint16_t rom; } chip = {5, 1};
 static uint32_t requested, host_baud;
 static bool enabled = true, tx_ok, host_ok, version_ok, change_chip;
 static unsigned step;
+static uint32_t requested_steps;
 static bool PE_parse_boot_argn(const char *name, uint32_t *v, unsigned size) {
-    assert(strcmp(name, "bt_baud") == 0 && size == sizeof(*v));
-    *v = requested;
-    return requested != 0;
+    assert(size == sizeof(*v));
+    if (strcmp(name, "bt_baud") == 0) {
+        *v = requested;
+        return requested != 0;
+    }
+    assert(strcmp(name, "bt") == 0);
+    *v = requested_steps;
+    return requested_steps != 0;
 }
 static void annibale_bt_uart_flow_control(bool value) {
     assert(value != enabled);
@@ -95,23 +101,24 @@ int main(void) {
     uint8_t tag[18] = {2, 14, 0, 0, 17, 0, 2, 0};
     tag[16] = 0x81;
     tag[17] = 0x11;
-    for (unsigned mode = 0; mode < 6; mode++) {
+    for (unsigned mode = 0; mode < 7; mode++) {
         host_baud = 115200;
         step = 0;
-        requested = mode ? 3000000 : 0;
+        requested = mode == 0 || mode == 2 ? 0 : 3000000;
+        requested_steps = mode == 2 || mode == 6 ? 4 : 0;
         tx_ok = mode != 2;
         host_ok = mode != 3;
         version_ok = mode != 4;
         change_chip = mode == 5;
-        assert(select_download_rate() == (mode < 2));
+        assert(select_download_rate() == (mode == 0 || mode == 1 || mode == 6));
         assert(enabled);
-        if (mode < 2) {
+        if (mode == 0 || mode == 1 || mode == 6) {
             struct edit edits[12];
             unsigned count;
-            assert(step == (mode ? 4u : 0u));
+            assert(step == (mode == 0 ? 0u : 4u));
             assert(nvm_edits(tag, sizeof(tag), edits, &count) && count == 2);
             assert(edits[0].at == 16 && edits[0].value == 1);
-            assert(edits[1].at == 17 && edits[1].value == (mode ? 0x0e : 0));
+            assert(edits[1].at == 17 && edits[1].value == (mode == 0 ? 0 : 0x0e));
         }
     }
 }

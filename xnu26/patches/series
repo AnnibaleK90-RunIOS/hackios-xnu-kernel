@@ -92,5 +92,11 @@
 90-bsd%netinet%raw_ip.c.patch
 91-bsd%netinet6%esp_core.c.patch
 92-pexpert%gen%bootargs.c.patch
-93-bsd%conf%files-hakios-fairplay.patch
-94-vm%apple-protect-decrypt-err.patch
+93-iokit%IOKit%IORegistryEntry.h.patch
+94-iokit%Kernel%IORegistryEntry.cpp.patch
+95-pexpert%pexpert%arm64%boot.h.patch
+96-pexpert%arm%pe_bootargs.c.patch
+97-osfmk%arm64%sptm%arm_init_sptm.c.patch
+98-bsd%kern%kern_sysctl.c.patch
+99-bsd%conf%files-hakios-fairplay.patch
+100-vm%apple-protect-decrypt-err.patch

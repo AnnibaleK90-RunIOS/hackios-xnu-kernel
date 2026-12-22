@@ -98,6 +98,9 @@ AppleBasebandPCIUserClient::cancelReads(bool close)
 		}
 	}
 	uint32_t n = bb_detach_reads(ch, last ? NULL : this, ended);
+	if (close) {
+		bb_owner_closed(fChannel, this);
+	}
 	IOLockWakeup(bb_lock, ch, false);
 	IOLockUnlock(bb_lock);
 	for (uint32_t i = 0; i < n; i++) {
@@ -132,7 +135,7 @@ AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(bb_lock);
-	bool completed = bb_host_write(fChannel, copy, len);
+	bool completed = bb_host_write(fChannel, copy, len, this);
 	IOLockUnlock(bb_lock);
 	if (completed) {
 		bb_sahara_stage_complete();
@@ -216,14 +219,14 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 		ch->sync_reads++;
 	}
 	clock_interval_to_deadline(BB_SYNC_READ_SECONDS, kSecondScale, &deadline);
-	while (ch->read_epoch == epoch && fReadEpoch == clientEpoch && !bb_frame_ready(fChannel) && waited == THREAD_AWAKENED) {
+	while (ch->read_epoch == epoch && fReadEpoch == clientEpoch && !bb_frame_ready(fChannel, this) && waited == THREAD_AWAKENED) {
 		waited = IOLockSleepDeadline(bb_lock, ch, deadline, THREAD_INTERRUPTIBLE);
 	}
 	if (ch->read_epoch != epoch || fReadEpoch != clientEpoch) {
 		IOLockUnlock(bb_lock);
 		return kIOReturnAborted;
 	}
-	bb_frame frame = bb_pop(fChannel);
+	bb_frame frame = bb_take_frame(fChannel, this);
 	IOLockUnlock(bb_lock);
 	if (frame.data == NULL) {
 		return waited == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
@@ -976,6 +979,7 @@ annibale_bb_start(void)
 		return;
 	}
 	bbq_init(&bb_qmux, bb_find_server, NULL);
+	bb_qmux.find_loc = bb_find_loc;
 	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
 	bb_qmux.no_wds = no_wds == 1;
 	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));

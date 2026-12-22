@@ -28,6 +28,7 @@
 #include "debug.h"
 #include "dp.h"
 #include "dp_peer.h"
+#include "dp_rx.h"
 #include "hal.h"
 #include "hif.h"
 #include "pci.h"
@@ -47,7 +48,6 @@
 #define WINDOW_RANGE_MASK	GENMASK(18, 0)
 #define WCN7850_VENDOR		0x17cb
 #define WCN7850_DEVICE		0x1107
-#define DATA_BUDGET		64
 
 enum ring_wake { RING_OTHER, RING_TIMEOUT, RING_SIGNAL, RING_IRQ, RING_WAKE_COUNT };
 
@@ -428,13 +428,25 @@ bus_looks(void *argument)
 		}
 		for (unsigned i = 0; bus.data && i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) {
 			spin_lock_bh(&srng_locks[i]);
-			int serviced = ath12k_dp_service_srng(ath12k_ab_to_dp(ab), &ab->ext_irq_grp[i], DATA_BUDGET);
+			int serviced = ath12k_dp_service_srng(ath12k_ab_to_dp(ab), &ab->ext_irq_grp[i], LX_DATA_BUDGET);
 			if (serviced > 0) {
 				had_traffic = true;
 				work += (unsigned)serviced;
 			}
-			more |= (serviced >= DATA_BUDGET);
+			more |= (serviced >= LX_DATA_BUDGET);
 			spin_unlock_bh(&srng_locks[i]);
+		}
+		/* WCN7850 has no host2rxdma interrupt. Retry after the completion handlers
+		 * have returned buffers, even if no more RX packets can arrive. */
+		if (bus.data) {
+			struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+			struct dp_rxdma_ring *rx = &dp->rx_refill_buf_ring;
+
+			if (READ_ONCE(rx->refill_pending)) {
+				LIST_HEAD(available);
+
+				ath12k_dp_rx_bufs_replenish(dp, rx, &available, LX_DATA_BUDGET);
+			}
 		}
 		bus.in_pass = false;
 

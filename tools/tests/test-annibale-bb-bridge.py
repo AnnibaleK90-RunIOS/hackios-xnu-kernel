@@ -891,8 +891,9 @@ def check_shared_open_read(tmp):
     clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     structs = cpp[cpp.index("struct bb_frame {"):cpp.index("struct bb_tx {")]
     funcs = "\n".join(grab(cpp, n) for n in (
-        "bb_push", "bb_pop", "bb_frame_ready", "bb_sahara_open", "bb_host_write", "bb_copy_reference", "bb_is_async", "bb_reply",
-        "bb_finish_read", "bb_complete", "bb_detach_reads"))
+        "bb_push", "bb_pop", "bb_frame_current", "bb_frame_matches", "bb_frame_ready", "bb_take_frame", "bb_sahara_open",
+        "bb_host_write", "bb_owner_closed", "bb_copy_reference", "bb_is_async", "bb_reply", "bb_finish_read", "bb_complete",
+        "bb_detach_reads"))
     read_m = grab(clients, "AppleBasebandPCIUserClient::read")
     write_m = grab(clients, "AppleBasebandPCIUserClient::write")
     close_m = grab(clients, "AppleBasebandPCIUserClient::cancelReads")
@@ -962,7 +963,7 @@ static void thread_call_enter(thread_call_t) { assert(locked); scheduled = true;
 static uint8_t bb_out[BB_FRAME_MAX];
 static struct bbs_dev bb_sahara;
 static uint64_t bb_images;
-static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t) {}
+static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t, void *) {}
 static unsigned stage_completions;
 static void bb_sahara_stage_complete(void) {
     IOLockLock(bb_lock);

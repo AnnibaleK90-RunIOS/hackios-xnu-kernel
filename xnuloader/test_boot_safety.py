@@ -409,7 +409,7 @@ class TestStandalonePackager(unittest.TestCase):
             # the rest of the release comes from the kernel's defaults, never from both places
             defaults = module.kernel_boot_defaults().decode().split()
             for expected in ('touchscreen=2', 'buttons=1', 'metal=1', 'cpufreq=1', 'wifi_mlo=1',
-                             'wifi_station=1', 'bt=4', 'ufs_native_auto_hibern8=2'):
+                             'wifi_station=1', 'wifi_ba=1', 'bt=4', 'ufs_native_auto_hibern8=2'):
                 self.assertIn(expected, defaults)
             self.assertFalse({a.split('=', 1)[0] for a in args} & {a.split('=', 1)[0] for a in defaults})
 
@@ -516,13 +516,24 @@ class TestStandalonePackager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'kernel').write_bytes(b'kernel fixture')
-            for length, refused in ((849, False), (850, True)):
-                result = subprocess.run(['python3', str(HERE / 'mkpayload.py'), '-o', str(root / 'p.bin'),
-                                         'kernel=' + str(root / 'kernel'), '--cmdline', 'x=' + 'y' * (length - 2)],
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode != 0, refused, result.stdout + result.stderr)
-                if refused:
-                    self.assertIn('the kernel takes 849', result.stderr)
+            for limit in (849, 3921):
+                if limit == 3921:
+                    (root / 'kernel').write_bytes(b'annibale.bootargs.v3:4096')
+                for length in sorted({849, 850, limit, limit + 1}):
+                    output = root / f'line-{limit}-{length}'
+                    line = 'x=' + 'y' * (length - 9) + ' last=7'
+                    result = subprocess.run(['python3', str(HERE / 'mkpayload.py'), '-o', str(output),
+                                             'kernel=' + str(root / 'kernel'), '--cmdline', line],
+                                            capture_output=True, text=True)
+                    if length > limit:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f'the kernel takes {limit}', result.stderr)
+                        self.assertFalse(output.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        image = output.read_bytes()
+                        self.assertEqual(image[8:24].rstrip(b'\0'), b'kernel4k' if length > 849 else b'kernel')
+                        self.assertIn(line.encode() + b'\0', image)
 
     def test_mkstandalone_script(self):
         script = HERE / "mkstandalone.py"

@@ -765,6 +765,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		.viewport_transform_disabled = work->viewportTransformEnabled ? 0u : 1u,
 		.primitive_restart_mode = work->primitiveRestartMode,
 		.resolve_yinvert_mask = work->resolveYInvertMask,
+		.output_yinvert_mask = work->outputYInvertMask,
 		.pass_opengl_mode_enabled = work->passOpenGLModeEnabled ? 1u : 0u,
 		.point_coord_yflip_enabled = work->pointCoordYFlipEnabled ? 1u : 0u,
 		.alpha_test_reference = work->alphaTestReference,

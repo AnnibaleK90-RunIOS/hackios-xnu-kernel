@@ -402,7 +402,7 @@ spmi_wait(vm_offset_t channel)
 	return status;
 }
 
-static void
+static bool
 pmic_gpio_read(const struct pmic_gpio *pin, vm_offset_t obsrv, uint32_t channel, const char *when)
 {
 	uint32_t status, data[2];
@@ -416,10 +416,20 @@ pmic_gpio_read(const struct pmic_gpio *pin, vm_offset_t obsrv, uint32_t channel,
 	printf("pcie: power: %s %s, channel %u, status %#x: MODE_CTL %#x, DIG_VIN_CTL %#x, DIG_PULL_CTL %#x, "
 	    "DIG_OUT_SOURCE_CTL %#x, EN_CTL %#x\n", pin->name, when, channel, status, data[0] & 0xff, data[0] >> 8 & 0xff,
 	    data[0] >> 16 & 0xff, data[1] & 0xff, data[1] >> 16 & 0xff);
+	if ((status & 0xf) != 1) {
+		return false;
+	}
+	for (unsigned index = 0; index < sizeof(pin->writes) / sizeof(pin->writes[0]); index++) {
+		unsigned offset = pin->writes[index][0] - 0x40;
+		if ((uint8_t)(data[offset / 4] >> (8 * (offset % 4))) != pin->writes[index][1]) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /* Read the pin, and with `set` configure it as `writes` says and read it again. */
-static void
+static bool
 pmic_gpio(const struct pmic_gpio *pin, bool set)
 {
 	static vm_offset_t core, cnfg, obsrv;
@@ -432,7 +442,7 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 		obsrv = ml_io_map(ARB_OBSRV_PHYS, ARB_OBSRV_SIZE);
 	}
 	if (core == 0 || cnfg == 0 || obsrv == 0) {
-		return;
+		return false;
 	}
 	for (channel = 0; channel < (ARB_CORE_SIZE - 0x2000) / 4; channel++) {
 		if ((rd(core + 0x2000 + 4 * channel) >> 8 & 0xfff) == pin->ppid) {
@@ -441,16 +451,16 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 	}
 	if (channel == (ARB_CORE_SIZE - 0x2000) / 4) {
 		printf("pcie: power: %s has no channel on the arbiter\n", pin->name);
-		return;
+		return false;
 	}
-	pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as found");
+	bool matched = pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as found");
 	if (!set) {
-		return;
+		return matched;
 	}
 	if ((rd(cnfg + 4 * channel) & 7) != 0 || (out = ml_io_map(ARB_CHNLS_PHYS + 0x1000UL * channel, 0x1000)) == 0) {
 		printf("pcie: power: %s: channel %u is written by system %u; not set\n", pin->name, channel,
 		    rd(cnfg + 4 * channel) & 7);
-		return;
+		return false;
 	}
 	for (unsigned i = 0; i < sizeof(pin->writes) / sizeof(pin->writes[0]); i++) {
 		annibale_spmi_lock();
@@ -461,10 +471,21 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 		if ((status & 0xf) != 1) {
 			printf("pcie: power: %s: the write of %#x to register %#x ended with status %#x\n", pin->name,
 			    pin->writes[i][1], pin->writes[i][0], status);
-			return;
+			return false;
 		}
 	}
-	pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as set");
+	return pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as set");
+}
+
+bool
+mhi_pcie_reset_bt(void)
+{
+	bool low = pmic_gpio(&bt_en_pin_low, true);
+	delay_for_interval(100, NSEC_PER_MSEC);
+	bool high = pmic_gpio(&bt_en_pin, true);
+	delay_for_interval(60, NSEC_PER_MSEC);
+	printf("bt: BT_EN reset verified low=%u high=%u\n", low, high);
+	return low && high;
 }
 
 /* ---- B, H, J: pins ------------------------------------------------------------------------------ */
@@ -722,6 +743,7 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 		if (bt_en != 0) {
 			/* Pulse BT_EN low before WLAN_EN so warm reboots reset WCN7850 BT back to ROM 115200. */
 			pmic_gpio(&bt_en_pin_low, true);
+			annibale_bt_uart_park(w->tlmm);
 			delay_for_interval(20, NSEC_PER_MSEC);
 			pmic_gpio(&bt_en_pin, true);
 		} else {

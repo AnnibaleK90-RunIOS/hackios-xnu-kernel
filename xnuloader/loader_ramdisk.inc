@@ -152,7 +152,9 @@ ramdisk_status(void)
 static int
 ramdisk_command(const char *cmd)
 {
-	if (str_eq(cmd, "getvar:ramdisk-protocol")) {
+	if (str_eq(cmd, "getvar:boot-line-length")) {
+		fb_reply("OKAY", "4096");
+	} else if (str_eq(cmd, "getvar:ramdisk-protocol")) {
 		fb_reply("OKAY", "1");
 	} else if (str_eq(cmd, "getvar:ramdisk-state")) {
 		ramdisk_status();
