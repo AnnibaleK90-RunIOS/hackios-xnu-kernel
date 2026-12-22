@@ -103,7 +103,13 @@ bool adreno8_direct_ring;                      /* cold-boot ordinary HFI/CP_INIT
 bool adreno8_gpu_stall;                        /* adreno8_gpu_stall=1 */
 bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
 bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
-bool adreno8_tlb_by_address = true;            /* adreno8_tlbiva=0 invalidates the whole context instead */
+/*
+ * Default to whole-context invalidation. Address-range TLBIVA invalidation left
+ * stale read-only translations after a BO's IOVA was reused for a read-write BO,
+ * producing a write permission SMMU fault (FSR 0x8) and stopping every GPU
+ * client. adreno8_tlbiva=1 restores the range path for comparison.
+ */
+bool adreno8_tlb_by_address = false;
 
 uint32_t adreno8_step;                         /* the one being performed */
 
@@ -421,8 +427,8 @@ adreno8_init(void)
 	adreno8_gpu_coherent = PE_parse_boot_argn("gpu_coherent", &one, sizeof(one)) && one == 1;
 	one = 0;
 	adreno8_gpu_recover_enabled = PE_parse_boot_argn("gpu_recover", &one, sizeof(one)) && one == 1;
-	one = 1;
-	adreno8_tlb_by_address = !PE_parse_boot_argn("adreno8_tlbiva", &one, sizeof(one)) || one != 0;
+	one = 0;
+	adreno8_tlb_by_address = PE_parse_boot_argn("adreno8_tlbiva", &one, sizeof(one)) && one != 0;
 	PE_parse_boot_argn("adreno8_skip", &adreno8_skip_steps, sizeof(adreno8_skip_steps));
 	PE_parse_boot_argn("adreno8_empty_powerup", &empty_powerup, sizeof(empty_powerup));
 	PE_parse_boot_argn("adreno8_raw_nop", &raw_nop, sizeof(raw_nop));
