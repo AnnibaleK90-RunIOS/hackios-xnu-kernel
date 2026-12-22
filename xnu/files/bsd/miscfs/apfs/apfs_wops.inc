@@ -116,206 +116,6 @@ wi_set_name(struct winode *i, uint64_t parent, const char *name, size_t len)
 	return wi_xf_set(i, APFS_INO_EXT_TYPE_NAME, APFS_XF_DO_NOT_COPY, buf, (uint16_t)(len + 1));
 }
 
-/* Signed adjustment without wrapping a directory counter. */
-static uint64_t
-wdir_signed_add(uint64_t value, int64_t delta)
-{
-	uint64_t want;
-
-	if (delta >= 0) {
-		return value + (uint64_t)delta;
-	}
-	want = (uint64_t)(-(delta + 1)) + 1;
-	return value > want ? value - want : 0;
-}
-
-static int
-wdir_stats_read(struct apfs_wtx *w, uint64_t dir, uint8_t *val, bool *found)
-{
-	uint8_t key[WTX_KEYMAX];
-	uint16_t kl = wk_simple(key, dir, APFS_TYPE_DIR_STATS), vl = 32;
-	int error = wbt_get(w, &w->fs, key, kl, val, &vl, 32);
-
-	*found = false;
-	if (error == ENOENT) {
-		bzero(val, 32);
-		return 0;
-	}
-	if (error) {
-		return error;
-	}
-	if (vl < 32) {
-		return EIO;
-	}
-	*found = true;
-	return 0;
-}
-
-static int
-wdir_stats_put(struct apfs_wtx *w, uint64_t dir, const uint8_t *val)
-{
-	uint8_t key[WTX_KEYMAX];
-	uint16_t kl = wk_simple(key, dir, APFS_TYPE_DIR_STATS);
-
-	return wbt_put(w, &w->fs, key, kl, val, 32);
-}
-
-static int
-wdir_stats_ensure(struct apfs_wtx *w, uint64_t dir)
-{
-	uint8_t val[32];
-	bool found;
-	int error = wdir_stats_read(w, dir, val, &found);
-
-	if (error || found) {
-		return error;
-	}
-	return wdir_stats_put(w, dir, val);
-}
-
-/*
- * One entry changed in `dir`: child_delta moves that directory's immediate child count,
- * while size_delta/desc_delta are the entry's recursive bytes and entries.  Every ancestor
- * that keeps a stats record (or has MAINTAIN_DIR_STATS set) receives the recursive change.
- */
-static int
-wdir_stats_chain(struct apfs_wtx *w, uint64_t dir, int child_delta, int64_t size_delta, int64_t desc_delta)
-{
-	bool first = true;
-
-	for (unsigned steps = 0; dir != 0 && steps < 256; steps++) {
-		struct winode *d = apfs_alloc(sizeof(*d));
-		uint8_t val[32];
-		bool found, maintain;
-		uint64_t parent;
-		int error;
-
-		if (d == NULL) {
-			return ENOMEM;
-		}
-		error = wi_load(w, dir, d);
-		if (error) {
-			apfs_free(d, sizeof(*d));
-			return error;
-		}
-		maintain = (wi_flags(d) & APFS_INODE_MAINTAIN_DIR_STATS) != 0;
-		if (!wi_isdir(d)) {
-			apfs_free(d, sizeof(*d));
-			return EIO;
-		}
-		parent = w_le64(d->f + WINO_PARENT);
-		apfs_free(d, sizeof(*d));
-		error = wdir_stats_read(w, dir, val, &found);
-		if (error) {
-			return error;
-		}
-		if (maintain || found) {
-			uint64_t children = w_le64(val), total_size = w_le64(val + 8);
-			uint64_t desc = w_le64(val + 16), gen = w_le64(val + 24);
-
-			if (first) {
-				children = wdir_signed_add(children, child_delta);
-			}
-			total_size = wdir_signed_add(total_size, size_delta);
-			desc = wdir_signed_add(desc, desc_delta);
-			gen++;
-			w_put_le64(val, children);
-			w_put_le64(val + 8, total_size);
-			w_put_le64(val + 16, desc);
-			w_put_le64(val + 24, gen);
-			error = wdir_stats_put(w, dir, val);
-			if (error) {
-				return error;
-			}
-		}
-		if (dir == APFS_ROOT_DIR_INO_NUM || dir == APFS_PRIV_DIR_INO_NUM ||
-		    parent < APFS_ROOT_DIR_INO_NUM || parent == dir) {
-			break;
-		}
-		dir = parent;
-		first = false;
-	}
-	return 0;
-}
-
-static int
-wdir_stats_entry(struct apfs_wtx *w, uint64_t dir, uint64_t child, int sign)
-{
-	struct winode *i = apfs_alloc(sizeof(*i));
-	uint64_t size = 0, desc = 1;
-	bool isdir;
-	int error;
-
-	if (i == NULL) {
-		return ENOMEM;
-	}
-	error = wi_load(w, child, i);
-	if (error) {
-		apfs_free(i, sizeof(*i));
-		return error;
-	}
-	isdir = wi_isdir(i);
-	if (isdir) {
-		uint8_t val[32];
-		bool found;
-
-		error = wdir_stats_read(w, child, val, &found);
-		if (error == 0 && found) {
-			size = w_le64(val + 8);
-			desc = w_le64(val + 16) + 1;
-		}
-	} else if ((wi_mode(i) & APFS_S_IFMT) == APFS_S_IFREG) {
-		uint64_t alloced;
-
-		wi_dstream(i, &size, &alloced);
-	}
-	apfs_free(i, sizeof(*i));
-	if (error) {
-		return error;
-	}
-	if (sign > 0 && isdir) {
-		error = wdir_stats_ensure(w, child);
-		if (error) {
-			return error;
-		}
-	}
-	int64_t sdelta = sign > 0 ? (int64_t)size : -(int64_t)size;
-	int64_t ddelta = sign > 0 ? (int64_t)desc : -(int64_t)desc;
-
-	return wdir_stats_chain(w, dir, sign, sdelta, ddelta);
-}
-
-static int
-wdir_stats_size(struct apfs_wtx *w, uint64_t parent, int64_t delta)
-{
-	if (delta == 0) {
-		return 0;
-	}
-	return wdir_stats_chain(w, parent, 0, delta, 0);
-}
-
-int
-apfs_w_dir_stats_init(struct apfs_wtx *w, uint64_t id, uint64_t children)
-{
-	uint8_t val[32];
-	bool found;
-	int error;
-
-	if (w == NULL || w->broken) {
-		return EIO;
-	}
-	if ((error = wop_begin(w, 0)) != 0) {
-		return error;
-	}
-	error = wdir_stats_read(w, id, val, &found);
-	if (error == 0) {
-		w_put_le64(val, children);
-		w_put_le64(val + 24, w_le64(val + 24) + 1);
-		error = wdir_stats_put(w, id, val);
-	}
-	return wop_end(w, error);
-}
-
 /* A directory gains or loses an entry. */
 static int
 wdir_adjust(struct apfs_wtx *w, uint64_t dir, int delta)
@@ -442,9 +242,6 @@ apfs_w_create(struct apfs_wtx *w, uint64_t dir, const char *name, size_t len,
 	}
 	if (error == 0) {
 		error = wd_put(w, key, kl, i->id, wmode_dtype(a->mode), 0, now);
-	}
-	if (error == 0) {
-		error = wdir_stats_entry(w, dir, i->id, 1);
 	}
 	if (error == 0) {
 		error = wdir_adjust(w, dir, 1);
@@ -597,9 +394,6 @@ apfs_w_link(struct apfs_wtx *w, uint64_t id, uint64_t dir, const char *name, siz
 		error = wi_store(w, i);
 	}
 	if (error == 0) {
-		error = wdir_stats_entry(w, dir, id, 1);
-	}
-	if (error == 0) {
 		error = wdir_adjust(w, dir, 1);
 	}
 	error = wop_end(w, error);
@@ -706,9 +500,6 @@ wunlink(struct apfs_wtx *w, uint64_t dir, struct wdent *d, struct winode *i, boo
 
 	*gone = false;
 	if (error == 0) {
-		error = wdir_stats_entry(w, dir, d->id, -1);
-	}
-	if (error == 0) {
 		error = wdir_adjust(w, dir, -1);
 	}
 	if (error) {
@@ -753,9 +544,6 @@ wunlink(struct apfs_wtx *w, uint64_t dir, struct wdent *d, struct winode *i, boo
 	}
 	if (error == 0) {
 		error = wd_put(w, okey, okl, i->id, wmode_dtype(wi_mode(i)), 0, apfs_now_ns());
-	}
-	if (error == 0) {
-		error = wdir_stats_entry(w, APFS_PRIV_DIR_INO_NUM, i->id, 1);
 	}
 	if (error == 0) {
 		error = wdir_adjust(w, APFS_PRIV_DIR_INO_NUM, 1);
@@ -836,9 +624,6 @@ apfs_w_reap(struct apfs_wtx *w, uint64_t id)
 	}
 	if (error == 0) {
 		error = wbt_del(w, &w->fs, key, kl);
-		if (error == 0) {
-			error = wdir_stats_entry(w, APFS_PRIV_DIR_INO_NUM, id, -1);
-		}
 		if (error == 0) {
 			error = wdir_adjust(w, APFS_PRIV_DIR_INO_NUM, -1);
 		}
@@ -1017,18 +802,6 @@ apfs_w_rename(struct apfs_wtx *w, uint64_t fdir, const char *fname, size_t flen,
 			error = wrename_name(w, ti, td.sibling, fdir, fn, fnl);
 		}
 		if (error == 0 && fdir != tdir) {
-			error = wdir_stats_entry(w, fdir, fd.id, -1);
-			if (error == 0) {
-				error = wdir_stats_entry(w, fdir, td.id, 1);
-			}
-			if (error == 0) {
-				error = wdir_stats_entry(w, tdir, td.id, -1);
-			}
-			if (error == 0) {
-				error = wdir_stats_entry(w, tdir, fd.id, 1);
-			}
-		}
-		if (error == 0 && fdir != tdir) {
 			error = wdir_adjust(w, fdir, 0);
 			if (error == 0) {
 				error = wdir_adjust(w, tdir, 0);
@@ -1074,12 +847,6 @@ apfs_w_rename(struct apfs_wtx *w, uint64_t fdir, const char *fname, size_t flen,
 	}
 	if (error == 0) {
 		error = wrename_name(w, fi, fd.sibling, tdir, tname, tlen);
-	}
-	if (error == 0 && fdir != tdir) {
-		error = wdir_stats_entry(w, fdir, fd.id, -1);
-	}
-	if (error == 0 && fdir != tdir) {
-		error = wdir_stats_entry(w, tdir, fd.id, 1);
 	}
 	if (error == 0) {
 		error = wdir_adjust(w, fdir, -1);
@@ -1217,11 +984,6 @@ wi_resize(struct apfs_wtx *w, struct winode *i, uint64_t size)
 	}
 	if (error == 0) {
 		error = wi_set_sparse(i, holes);
-	}
-	if (error == 0 && size != cur) {
-		int64_t delta = size > cur ? (int64_t)(size - cur) : -(int64_t)(cur - size);
-
-		error = wdir_stats_size(w, w_le64(i->f + WINO_PARENT), delta);
 	}
 	return error;
 }

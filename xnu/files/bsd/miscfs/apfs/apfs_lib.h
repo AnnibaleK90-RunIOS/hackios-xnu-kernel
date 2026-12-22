@@ -537,15 +537,6 @@ int apfs_cursor_next(struct apfs_cursor *cur, struct apfs_rec *rec);
  */
 int apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino);
 
-struct apfs_dir_stats {
-	uint64_t children;
-	uint64_t total_size;
-	uint64_t chained_key;
-	uint64_t gen_count;
-};
-/* The directory's APFS_TYPE_DIR_STATS record, if it keeps one. */
-int apfs_dir_stats_get(struct apfs_vol *vol, uint64_t dir_id, struct apfs_dir_stats *out);
-
 int apfs_omap_lookup(struct apfs_omap *omap, uint64_t oid, apfs_xid_t want_xid, uint64_t *addr);
 int apfs_xfields_find(const uint8_t *buf, uint16_t len, uint8_t want, const uint8_t **out,
         uint16_t *out_len);
@@ -625,9 +616,6 @@ int apfs_extentref_open(struct apfs_vol *vol, struct apfs_btree *tree);
  */
 int apfs_cfile_init(struct apfs_vol *vol, const struct apfs_inode *ino,
     struct apfs_cfile *cf);
-
-/* Type of the decmpfs header (0 when none); callers use the dataless types above. */
-int apfs_dataless_type(struct apfs_vol *vol, const struct apfs_inode *ino, uint32_t *type);
 
 /* Give back everything a context holds.  Safe on a zeroed or already finished one. */
 void apfs_cfile_fini(struct apfs_cfile *cf);

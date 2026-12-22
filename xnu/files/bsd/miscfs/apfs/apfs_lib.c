@@ -1559,38 +1559,6 @@ apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino)
 }
 
 int
-apfs_dir_stats_get(struct apfs_vol *vol, uint64_t dir_id, struct apfs_dir_stats *out)
-{
-	struct apfs_cursor cur;
-	struct apfs_rec rec;
-	int error;
-
-	if (out == NULL) {
-		return EINVAL;
-	}
-	bzero(out, sizeof(*out));
-	error = apfs_seek(&vol->tree, dir_id, APFS_TYPE_DIR_STATS, &cur);
-	if (error) {
-		return error;
-	}
-	error = apfs_cursor_next(&cur, &rec);
-	if (error) {
-		return error;
-	}
-	if (rec.obj_id != dir_id || rec.type != APFS_TYPE_DIR_STATS) {
-		return ENOENT;
-	}
-	if (rec.val == NULL || rec.val_len < 32) {
-		return EIO;
-	}
-	out->children = le64(rec.val);
-	out->total_size = le64(rec.val + 8);
-	out->chained_key = le64(rec.val + 16);
-	out->gen_count = le64(rec.val + 24);
-	return 0;
-}
-
-int
 apfs_inode_size(struct apfs_vol *vol, const struct apfs_inode *ino, uint64_t *size)
 {
 	bool compressed = false, in_rsrc = false;
@@ -2691,32 +2659,11 @@ cfile_header(struct apfs_vol *vol, const struct apfs_inode *ino, bool *compresse
 	case APFS_DECMPFS_TYPE_LZBITMAP_RSRC:
 		*in_rsrc = true;
 		return 0;
-	case APFS_DECMPFS_TYPE_DATALESS_FILE:
-	case APFS_DECMPFS_TYPE_DATALESS_PKG:
-		*in_rsrc = false;
-		return 0;
 	default:
 		apfs_log("inode %llu: decmpfs type %u is not supported\n",
 		    (unsigned long long)ino->obj_id, *type);
 		return ENOTSUP;
 	}
-}
-
-/* Is this inode a FileProvider placeholder (dataless decmpfs), and which kind? */
-int
-apfs_dataless_type(struct apfs_vol *vol, const struct apfs_inode *ino, uint32_t *type)
-{
-	bool compressed, in_rsrc;
-	uint64_t size;
-	uint32_t t = 0;
-	int error;
-
-	error = cfile_header(vol, ino, &compressed, &t, &size, &in_rsrc);
-	if (error) {
-		return error;
-	}
-	*type = compressed ? t : 0;
-	return 0;
 }
 
 void
@@ -2939,12 +2886,6 @@ cfile_setup(struct apfs_vol *vol, const struct apfs_inode *ino, struct apfs_cfil
 		return error;
 	}
 	if (!cf->compressed) {
-		cf->ready = true;
-		return 0;
-	}
-	if (cf->type == APFS_DECMPFS_TYPE_DATALESS_FILE ||
-	    cf->type == APFS_DECMPFS_TYPE_DATALESS_PKG) {
-		cf->held_cap = 0;
 		cf->ready = true;
 		return 0;
 	}
@@ -3252,19 +3193,6 @@ read_cfile_attr(struct apfs_vol *vol, const struct apfs_inode *ino,
 	int error = 0;
 
 	*out = 0;
-	if (cf->type == APFS_DECMPFS_TYPE_DATALESS_FILE ||
-	    cf->type == APFS_DECMPFS_TYPE_DATALESS_PKG) {
-		if (off < cf->size) {
-			size_t n = (size_t)(cf->size - off);
-
-			if (n > len) {
-				n = len;
-			}
-			memset(buf, 0, n);
-			*out = n;
-		}
-		return 0;
-	}
 	if (cf->held_cap != 0 && cf->held == 0) {
 		plain = cf->held_data;          /* produced on an earlier call */
 		plain_len = cf->held_len;
